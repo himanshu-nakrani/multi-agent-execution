@@ -10,6 +10,7 @@ import asyncio
 import contextvars
 import copy
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
@@ -1411,38 +1412,59 @@ async def _run_worker() -> None:
         activities.resolve_effect,
         activities.finish_execution,
     ]
-    workers = [
-        Worker(
-            client,
-            task_queue=settings.temporal_task_queue,
-            workflows=[ExecutionWorkflow],
-            activities=persistence,
-            max_concurrent_activities=32,
-        ),
-        Worker(
-            client,
-            task_queue=queues["model"],
-            activities=[activities.execute_agent],
-            max_concurrent_activities=settings.global_model_concurrency,
-        ),
-        Worker(
-            client,
-            task_queue=queues["tool"],
-            activities=[activities.execute_agent],
-            max_concurrent_activities=settings.global_model_concurrency,
-        ),
-        Worker(
-            client,
-            task_queue=queues["publish"],
-            activities=[activities.execute_effect],
-            max_concurrent_activities=settings.global_model_concurrency,
-        ),
-    ]
-    # Temporal durably replays workflows after process restart. These workers
-    # are deliberately separate pollers so publish/tool backlog cannot block
-    # model work. Only the model cap has a per-tenant limiter, and it is local
-    # to this process rather than a cluster-wide guarantee.
-    await asyncio.gather(*(worker.run() for worker in workers))
+    concurrency = {
+        "persistence": 32,
+        "model": settings.global_model_concurrency,
+        "tool": settings.global_model_concurrency,
+        "publish": settings.global_model_concurrency,
+    }
+    executors = {
+        name: ThreadPoolExecutor(
+            max_workers=count,
+            thread_name_prefix=f"temporal-{name}-activity",
+        )
+        for name, count in concurrency.items()
+    }
+    try:
+        workers = [
+            Worker(
+                client,
+                task_queue=settings.temporal_task_queue,
+                workflows=[ExecutionWorkflow],
+                activities=persistence,
+                max_concurrent_activities=concurrency["persistence"],
+                activity_executor=executors["persistence"],
+            ),
+            Worker(
+                client,
+                task_queue=queues["model"],
+                activities=[activities.execute_agent],
+                max_concurrent_activities=concurrency["model"],
+                activity_executor=executors["model"],
+            ),
+            Worker(
+                client,
+                task_queue=queues["tool"],
+                activities=[activities.execute_agent],
+                max_concurrent_activities=concurrency["tool"],
+                activity_executor=executors["tool"],
+            ),
+            Worker(
+                client,
+                task_queue=queues["publish"],
+                activities=[activities.execute_effect],
+                max_concurrent_activities=concurrency["publish"],
+                activity_executor=executors["publish"],
+            ),
+        ]
+        # Temporal durably replays workflows after process restart. These workers
+        # are deliberately separate pollers so publish/tool backlog cannot block
+        # model work. Only the model cap has a per-tenant limiter, and it is local
+        # to this process rather than a cluster-wide guarantee.
+        await asyncio.gather(*(worker.run() for worker in workers))
+    finally:
+        for executor in executors.values():
+            executor.shutdown(wait=True, cancel_futures=True)
 
 
 def run_worker() -> None:

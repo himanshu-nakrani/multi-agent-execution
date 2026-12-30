@@ -19,11 +19,14 @@ services:
   temporal:
     image: temporalio/auto-setup:1.27.2
     environment:
-      DB: postgresql
+      DB: postgres12
+      DBNAME: temporal_store
+      VISIBILITY_DBNAME: temporal_visibility
       DB_PORT: 5432
       POSTGRES_SEEDS: postgres
       POSTGRES_USER: temporal
       POSTGRES_PWD: temporal
+      BIND_ON_IP: 0.0.0.0
       DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
     ports:
       - "7233:7233"
@@ -32,7 +35,7 @@ services:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "localhost:7233"]
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "temporal:7233"]
       interval: 5s
       timeout: 5s
       retries: 20

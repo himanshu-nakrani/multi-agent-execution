@@ -46,6 +46,14 @@ python3 scripts/demo_reference.py
 
 It registers versioned agents, runs research and metrics concurrently, joins them into a draft, waits for exact-revision approval, and publishes to the mock outbox.
 
+```bash
+# Reject the exact artifact and publish nothing.
+python3 scripts/demo_reference.py --decision reject
+
+# Cancel an active attempt; the repeated key returns 202 then 200.
+python3 scripts/demo_reference.py --cancel --latency-s 5
+```
+
 ## Run with Postgres and Temporal
 
 ```bash
@@ -88,7 +96,7 @@ The tests use deterministic mock activities and isolated databases. They cover g
 ### Current evidence boundary
 
 - No 500-workflow/100-failure campaign has been run; no p95 recovery or fairness-target result is claimed.
-- Temporal modules have scoped activity/helper tests and offline workflow-sandbox validation. A live Temporal-server/Docker campaign is still required before claiming deployed recovery targets.
+- The real worker and API have been exercised with `WorkflowEnvironment.start_local()` and a scratch Postgres database through approval, non-confirmable reconciliation, rejection, and cancellation. Compose is statically validated but has not been run with Docker.
 - Model caps are process-local; worker replicas multiply them. Cross-process fair queueing remains deployment work.
 - Activities use deterministic ADK-like mocks, filesystem artifacts, and a mock outbox. Real Google ADK, MCP providers, model gateways, and shared object storage must be substituted at those typed boundaries.
 - A local database uniqueness rule cannot prove exactly one remote effect. Safety comes from destination dedup/receipt lookup or explicit reconciliation.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -27,6 +28,7 @@ from app.temporal import (
     resource_task_queues,
     retry_policy_for_node,
 )
+import app.worker as worker_module
 from app.worker import TemporalActivities
 
 
@@ -575,3 +577,51 @@ def test_cancel_waits_for_uncertain_effect_then_preserves_terminal_cancel(harnes
         assert run.finished_at is not None
         assert session.scalar(select(Effect).where(Effect.run_id == run_id)).status == "reconciled"
     assert outbox_count(factory, run_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_constructs_sized_activity_executors_and_shuts_them_down(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        worker_module,
+        "settings",
+        SimpleNamespace(
+            temporal_host="localhost:7233",
+            temporal_namespace="default",
+            temporal_task_queue="worker-test",
+            artifact_root=tmp_path,
+            tenant_model_concurrency=4,
+            global_model_concurrency=6,
+        ),
+    )
+
+    async def fake_connect(*args, **kwargs):
+        return object()
+
+    created = []
+
+    class FakeWorker:
+        def __init__(self, client, **kwargs):
+            self.kwargs = kwargs
+            created.append(self)
+
+        async def run(self):
+            return None
+
+    monkeypatch.setattr(worker_module.Client, "connect", fake_connect)
+    monkeypatch.setattr(worker_module, "Worker", FakeWorker)
+
+    await worker_module._run_worker()
+
+    assert len(created) == 4
+    assert {worker.kwargs["task_queue"] for worker in created} == {
+        "worker-test",
+        "worker-test:model",
+        "worker-test:tool",
+        "worker-test:publish",
+    }
+    for worker in created:
+        executor = worker.kwargs["activity_executor"]
+        assert isinstance(executor, ThreadPoolExecutor)
+        assert executor._max_workers == worker.kwargs["max_concurrent_activities"]
+        with pytest.raises(RuntimeError, match="shutdown"):
+            executor.submit(lambda: None)

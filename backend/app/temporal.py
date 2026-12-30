@@ -487,7 +487,7 @@ class ExecutionWorkflow:
                 done = [node_id for node_id, state in running.items() if state["task"].done()]
                 if not done:
                     await workflow.wait_condition(
-                        lambda: self._has_signals
+                        lambda: self._has_signals()
                         or any(state["task"].done() for state in running.values())
                     )
                     continue
@@ -529,7 +529,7 @@ class ExecutionWorkflow:
 
             if self._terminal_request or self._reconciliation:
                 if not running:
-                    await workflow.wait_condition(lambda: self._has_signals)
+                    await workflow.wait_condition(lambda: self._has_signals())
                 continue
 
             ready = [
@@ -776,7 +776,7 @@ class ExecutionWorkflow:
                     return {"status": "expired"}
                 try:
                     await workflow.wait_condition(
-                        lambda: self._has_signals,
+                        lambda: self._has_signals(),
                         timeout=remaining,
                         timeout_summary=f"approval:{node['id']}",
                     )
