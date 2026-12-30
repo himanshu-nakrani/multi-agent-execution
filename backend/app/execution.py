@@ -93,11 +93,19 @@ class LocalEngine:
         self._stop = threading.Event()
         self._closed = False
         self.last_scheduler_error: Exception | None = None
+        self._global_model_cap = max(1, int(settings.global_model_concurrency))
+        self._tenant_model_cap = max(1, int(settings.tenant_model_concurrency))
+        self._global_model_semaphore = threading.BoundedSemaphore(self._global_model_cap)
+        self._tenant_semaphores: dict[str, threading.BoundedSemaphore] = {}
         # MockOutbox accepts any callable returning a session context manager.
         # Serializing DB work also makes in-memory SQLite test engines safe.
         self.outbox = MockOutbox(session_factory=self._session)  # type: ignore[arg-type]
-        self._executor = ThreadPoolExecutor(
-            max_workers=max(1, max_workers), thread_name_prefix="local-activity"
+        self._model_executor = ThreadPoolExecutor(
+            max_workers=max(1, min(max_workers, self._global_model_cap)),
+            thread_name_prefix="local-model",
+        )
+        self._publish_executor = ThreadPoolExecutor(
+            max_workers=max(1, max_workers), thread_name_prefix="local-publish"
         )
         self._dispatcher = threading.Thread(
             target=self._dispatch_loop, name="local-dispatcher", daemon=True
@@ -123,6 +131,25 @@ class LocalEngine:
     def _cancel_event(self, run_id: str) -> threading.Event:
         with self._state_lock:
             return self._cancel_events.setdefault(run_id, threading.Event())
+
+    def _try_acquire_model(self, tenant_id: str) -> tuple[Any, ...] | None:
+        """Reserve capacity before creating work, so waiters never fill workers."""
+
+        if not self._global_model_semaphore.acquire(blocking=False):
+            return None
+        with self._state_lock:
+            tenant_semaphore = self._tenant_semaphores.setdefault(
+                tenant_id, threading.BoundedSemaphore(self._tenant_model_cap)
+            )
+        if not tenant_semaphore.acquire(blocking=False):
+            self._global_model_semaphore.release()
+            return None
+        return self._global_model_semaphore, tenant_semaphore
+
+    @staticmethod
+    def _release_permits(permits: tuple[Any, ...]) -> None:
+        for semaphore in reversed(permits):
+            semaphore.release()
 
     def _signal(self) -> None:
         with self._condition:
@@ -265,12 +292,12 @@ class LocalEngine:
         nodes: list[dict[str, Any]], failed_node_id: str
     ) -> bool:
         consumers = [node for node in nodes if failed_node_id in (node.get("depends_on") or [])]
-        if not consumers:
-            return True
         optional_consumers = [
             node for node in nodes if failed_node_id in (node.get("optional_depends_on") or [])
         ]
-        return len(consumers) + len(optional_consumers) > len(optional_consumers)
+        if not consumers and not optional_consumers:
+            return True
+        return bool(consumers)
 
     def _schedule_run(self, run_id: str) -> None:
         with self._run_lock(run_id), self._session() as session:
@@ -349,16 +376,188 @@ class LocalEngine:
                 self._signal()
                 return
 
-            dispatches: list[tuple[str, str, int, str]] = []
+            dispatches: list[tuple[str, str, int, str, tuple[Any, ...], bool]] = []
             for node in ready:
-                dispatches.append(
-                    self._prepare_attempt_locked(session, run, node, grouped, latest)
-                )
-            session.commit()
+                allowed, reason, details, estimate = self._budget_gate(session, run, node)
+                if not allowed:
+                    self._record_budget_exceeded_locked(
+                        session, run, node, grouped, latest, reason, details, estimate
+                    )
+                    break
+                is_publish = bool(node.get("effect"))
+                permits = () if is_publish else self._try_acquire_model(run.tenant_id)
+                if permits is None:
+                    continue
+                try:
+                    prepared = self._prepare_attempt_locked(
+                        session, run, node, grouped, latest
+                    )
+                except Exception:
+                    self._release_permits(permits)
+                    raise
+                dispatches.append((*prepared, permits, is_publish))
+            try:
+                session.commit()
+            except Exception:
+                for _, _, _, _, permits, _ in dispatches:
+                    self._release_permits(permits)
+                raise
 
-        for run_id, node_id, ordinal, lease_id in dispatches:
-            self._submit_attempt(run_id, node_id, ordinal, lease_id)
+        for run_id, node_id, ordinal, lease_id, permits, is_publish in dispatches:
+            self._submit_attempt(
+                run_id, node_id, ordinal, lease_id, permits, is_publish
+            )
         self._signal()
+
+    def _budget_gate(
+        self, session: Session, run: Run, node: dict[str, Any]
+    ) -> tuple[bool, str, dict[str, Any], float]:
+        resolved = self._resolved_agent(run, node)
+        limits = resolved.get("resource_limits") or {}
+        previous = session.scalar(
+            select(NodeAttempt)
+            .where(
+                NodeAttempt.run_id == run.run_id,
+                NodeAttempt.tenant_id == run.tenant_id,
+                NodeAttempt.node_id == node["id"],
+            )
+            .order_by(NodeAttempt.ordinal.desc())
+        )
+        restored = bool(
+            node.get("effect")
+            and previous
+            and previous.status == "interrupted"
+            and previous.output_ref
+        )
+        estimate = (
+            0.0
+            if restored
+            else max(0.0, float(limits.get("estimated_cost_usd", 0) or 0))
+        )
+        ledger = list(
+            session.scalars(
+                select(CostLedger).where(
+                    CostLedger.run_id == run.run_id,
+                    CostLedger.tenant_id == run.tenant_id,
+                )
+            )
+        )
+        committed = sum(float(entry.reserved_usd or 0) for entry in ledger)
+        ledger_attempts = {(entry.node_id, entry.attempt_ordinal) for entry in ledger}
+        attempts = list(
+            session.scalars(
+                select(NodeAttempt).where(
+                    NodeAttempt.run_id == run.run_id,
+                    NodeAttempt.tenant_id == run.tenant_id,
+                )
+            )
+        )
+        for attempt in attempts:
+            key = (attempt.node_id, attempt.ordinal)
+            if attempt.status not in {"running", "waiting"} or key in ledger_attempts:
+                continue
+            attempt_node = self._node(run, attempt.node_id)
+            if attempt_node.get("type") == "approval":
+                continue
+            attempt_limits = self._resolved_agent(run, attempt_node).get("resource_limits") or {}
+            committed += max(
+                0.0, float(attempt_limits.get("estimated_cost_usd", 0) or 0)
+            )
+        remaining = float(run.cost_reserved or 0) - committed
+        details = {
+            "estimated_cost_usd": estimate,
+            "remaining_reserved_usd": remaining,
+        }
+        if estimate > remaining + 1e-9:
+            return False, "cost_exceeded", details, estimate
+
+        now = datetime.now(timezone.utc)
+        started_at = _utc(run.started_at or run.created_at) or now
+        wall_clock_limit = float(
+            (run.graph.get("limits") or {}).get("max_wall_clock_s", 90000)
+        )
+        remaining_wall_clock = wall_clock_limit - (now - started_at).total_seconds()
+        node_wall_clock = float(limits.get("max_wall_clock_s", 0) or 0)
+        details["remaining_wall_clock_s"] = remaining_wall_clock
+        details["node_max_wall_clock_s"] = node_wall_clock
+        if remaining_wall_clock <= 0 or (
+            node_wall_clock > 0 and node_wall_clock > remaining_wall_clock
+        ):
+            return False, "wall_clock_exceeded", details, estimate
+        return True, "", details, estimate
+
+    def _record_budget_exceeded_locked(
+        self,
+        session: Session,
+        run: Run,
+        node: dict[str, Any],
+        grouped: dict[str, list[NodeAttempt]],
+        latest: dict[str, NodeAttempt],
+        reason: str,
+        details: dict[str, Any],
+        estimate: float,
+    ) -> None:
+        node_id = node["id"]
+        rows = grouped.get(node_id, [])
+        ordinal = max((row.ordinal for row in rows), default=0) + 1
+        lease_id = uuid.uuid4().hex
+        manifest, reference_manifest, missing = self._input_manifest(run, node, latest)
+        input_artifact = self.artifact_store.write(
+            manifest,
+            tenant_id=run.tenant_id,
+            run_id=run.run_id,
+            node_id=node_id,
+            ordinal=ordinal,
+            kind="input",
+        )
+        now = datetime.now(timezone.utc)
+        session.add(
+            NodeAttempt(
+                run_id=run.run_id,
+                tenant_id=run.tenant_id,
+                node_id=node_id,
+                ordinal=ordinal,
+                lease_id=lease_id,
+                status="failed",
+                input_ref=input_artifact.ref,
+                input_manifest=manifest,
+                error_class="budget_exceeded",
+                started_at=now,
+                finished_at=now,
+            )
+        )
+        resolved = self._resolved_agent(run, node)
+        limits = resolved.get("resource_limits") or {}
+        session.add(
+            CostLedger(
+                run_id=run.run_id,
+                tenant_id=run.tenant_id,
+                node_id=node_id,
+                attempt_ordinal=ordinal,
+                reserved_usd=estimate,
+                actual_usd=0,
+                model=str(limits.get("model") or "mock"),
+                tokens_in=0,
+                tokens_out=0,
+            )
+        )
+        self._append_event(
+            session,
+            run,
+            "attempt.failed",
+            {
+                "node_id": node_id,
+                "ordinal": ordinal,
+                "lease_id": lease_id,
+                "error_class": "budget_exceeded",
+                "reason": reason,
+                "details": details,
+                "input_ref": input_artifact.ref,
+                "input_hash": input_artifact.hash,
+                "input_manifest": reference_manifest,
+                "missing_optional": missing,
+            },
+        )
 
     def _input_manifest(
         self,
@@ -425,6 +624,20 @@ class LocalEngine:
             output=copy.deepcopy(previous.output) if restored_output else None,
         )
         session.add(attempt)
+        if restored_output:
+            session.add(
+                CostLedger(
+                    run_id=run.run_id,
+                    tenant_id=run.tenant_id,
+                    node_id=node_id,
+                    attempt_ordinal=ordinal,
+                    reserved_usd=0,
+                    actual_usd=0,
+                    model="mock",
+                    tokens_in=0,
+                    tokens_out=0,
+                )
+            )
         self._append_event(
             session,
             run,
@@ -512,19 +725,35 @@ class LocalEngine:
             },
         )
 
-    def _submit_attempt(self, run_id: str, node_id: str, ordinal: int, lease_id: str) -> None:
+    def _submit_attempt(
+        self,
+        run_id: str,
+        node_id: str,
+        ordinal: int,
+        lease_id: str,
+        permits: tuple[Any, ...],
+        is_publish: bool,
+    ) -> None:
         with self._state_lock:
             if self._closed or self._stop.is_set():
+                self._release_permits(permits)
                 return
             self._active_leases.add(lease_id)
+        executor = self._publish_executor if is_publish else self._model_executor
         try:
-            future = self._executor.submit(
+            future = executor.submit(
                 self._run_attempt, run_id, node_id, ordinal, lease_id
             )
-            future.add_done_callback(lambda _: self._lease_finished(lease_id))
         except Exception:
+            self._release_permits(permits)
             self._lease_finished(lease_id)
             raise
+
+        def finished(_: Any) -> None:
+            self._release_permits(permits)
+            self._lease_finished(lease_id)
+
+        future.add_done_callback(finished)
 
     def _lease_finished(self, lease_id: str) -> None:
         with self._state_lock:
@@ -1158,7 +1387,7 @@ class LocalEngine:
             attempt.finished_at = now
         run.status = "expired"
         run.finished_at = now
-        self._cancel_event(run_id).set()
+        self._cancel_event(run.run_id).set()
         self._append_event(
             session,
             run,
@@ -1370,9 +1599,6 @@ class LocalEngine:
                     (row.run_id, row.node_id, row.ordinal, row.lease_id) for row in candidates
                 ]
             for run_id, node_id, ordinal, lease_id in identities:
-                with self._state_lock:
-                    if lease_id in self._active_leases:
-                        continue
                 with self._run_lock(run_id), self._session() as session:
                     run = self._get_run(session, run_id, for_update=True)
                     if run.status != "running" or run.cancel_requested:
@@ -1397,11 +1623,18 @@ class LocalEngine:
                             Effect.tenant_id == run.tenant_id, Effect.effect_key == key
                         )
                     )
-                    if (
-                        spec.get("mode") == "non_confirmable"
-                        and spec.get("crash_after_accept")
+                    crash_candidate = bool(
+                        spec.get("crash_after_accept")
+                        and attempt.output_ref
                         and effect
                         and effect.status == "intended"
+                    )
+                    with self._state_lock:
+                        if lease_id in self._active_leases and not crash_candidate:
+                            continue
+                    if (
+                        spec.get("mode") == "non_confirmable"
+                        and crash_candidate
                     ):
                         effect.status = "uncertain"
                         attempt.status = "uncertain"
@@ -1471,4 +1704,5 @@ class LocalEngine:
         self._dispatcher.join(timeout=2)
         if self._reaper is not None:
             self._reaper.join(timeout=2)
-        self._executor.shutdown(wait=True, cancel_futures=True)
+        self._model_executor.shutdown(wait=True, cancel_futures=True)
+        self._publish_executor.shutdown(wait=True, cancel_futures=True)

@@ -932,6 +932,10 @@ class ControlPlane:
             self._idempotency_record(identity, operation, key, request_hash)
         )
         if replay:
+            if run.cancel_requested or run.status in TERMINAL_STATES:
+                # Cancel has an endpoint-specific contract: repeats return 200
+                # with current terminal state, even when the key is reused.
+                return 200, self._cancellation_body(identity, run)
             return replay
         if run.cancel_requested or run.status in TERMINAL_STATES:
             return 200, self._cancellation_body(identity, run)

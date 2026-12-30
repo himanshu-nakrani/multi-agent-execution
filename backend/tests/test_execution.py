@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
+import app.execution as execution_module
 from app.contracts import derive_effect_key
 from app.db import Base
 from app.execution import ExecutionError, LocalEngine
@@ -82,7 +84,13 @@ def effect_spec(mode: str = "dedup", **faults: bool) -> dict:
     }
 
 
-def create_run(factory, nodes: list[dict], *, run_id: str | None = None) -> str:
+def create_run(
+    factory,
+    nodes: list[dict],
+    *,
+    run_id: str | None = None,
+    tenant_id: str = "tenant-a",
+) -> str:
     run_id = run_id or f"run_{uuid.uuid4().hex}"
     agents = {
         node["agent"]: node["resolved_agent"]
@@ -94,7 +102,7 @@ def create_run(factory, nodes: list[dict], *, run_id: str | None = None) -> str:
             Run(
                 run_id=run_id,
                 engine_id=f"local-{run_id}",
-                tenant_id="tenant-a",
+                tenant_id=tenant_id,
                 workflow_id="wf-test",
                 workflow_revision=1,
                 status="queued",
@@ -109,8 +117,10 @@ def create_run(factory, nodes: list[dict], *, run_id: str | None = None) -> str:
     return run_id
 
 
-def start(factory, engine: LocalEngine, nodes: list[dict]) -> str:
-    run_id = create_run(factory, nodes)
+def start(
+    factory, engine: LocalEngine, nodes: list[dict], *, tenant_id: str = "tenant-a"
+) -> str:
+    run_id = create_run(factory, nodes, tenant_id=tenant_id)
     engine.start_run(run_id)
     return run_id
 
@@ -215,11 +225,13 @@ def test_parallel_dag_join_events_cost_and_projection(harness):
 
         run = session.scalar(select(Run).where(Run.run_id == run_id))
         run.status = "failed"
+        run.cost_reserved = 0
         run.projection_seq = 0
         session.commit()
         rebuilt = rebuild_projection(session, run_id)
         assert rebuilt["status"] == "succeeded"
         assert rebuilt["completed_nodes"] == view["completed_nodes"]
+        assert rebuilt["cost"]["reserved_usd"] == view["cost"]["reserved_usd"]
         assert rebuilt["projection"]["projected_event_seq"] == len(events)
         assert rebuilt["projection"]["lag_ms"] == 0
 
@@ -439,9 +451,8 @@ def test_non_confirmable_lost_ack_never_retries_and_operator_resumes(harness):
 
 def test_crash_recovery_dedups_and_does_not_recompute_upstream(harness):
     factory, engine = harness
-    run_id = start(
+    run_id = create_run(
         factory,
-        engine,
         [
             activity_node("research"),
             activity_node(
@@ -451,6 +462,14 @@ def test_crash_recovery_dedups_and_does_not_recompute_upstream(harness):
             ),
         ],
     )
+    with factory() as session:
+        run = session.scalar(select(Run).where(Run.run_id == run_id))
+        run.cost_reserved = 0.02
+        graph = dict(run.graph)
+        graph["limits"] = {"max_cost_usd": 0.02, "max_wall_clock_s": 90000}
+        run.graph = graph
+        session.commit()
+    engine.start_run(run_id)
     wait_effect(factory, engine, run_id, "intended")
     deadline = time.monotonic() + 2
     while outbox_count(factory, run_id) != 1 and time.monotonic() < deadline:
@@ -580,3 +599,134 @@ def test_activity_enforces_tools_and_output_schema(harness, policy, tools, expec
             select(Event).where(Event.run_id == run_id, Event.type == "attempt.failed")
         )
         assert event.payload["error_class"] == expected_error
+
+
+def test_cost_budget_fails_before_model_call(harness):
+    factory, engine = harness
+    run_id = create_run(factory, [activity_node("expensive")])
+    with factory() as session:
+        run = session.scalar(select(Run).where(Run.run_id == run_id))
+        run.cost_reserved = 0.001
+        graph = dict(run.graph)
+        graph["limits"] = {"max_cost_usd": 0.001, "max_wall_clock_s": 90000}
+        run.graph = graph
+        session.commit()
+    engine.start_run(run_id)
+
+    assert engine.wait_for_terminal(run_id, 3) == "failed"
+    with factory() as session:
+        attempt = session.scalar(select(NodeAttempt).where(NodeAttempt.run_id == run_id))
+        assert attempt.error_class == "budget_exceeded"
+        assert attempt.output_ref is None
+        event = session.scalar(
+            select(Event).where(Event.run_id == run_id, Event.type == "attempt.failed")
+        )
+        assert event.payload["reason"] == "cost_exceeded"
+        assert session.scalar(
+            select(func.count(Event.seq)).where(
+                Event.run_id == run_id, Event.type == "node.dispatched"
+            )
+        ) == 0
+        ledger = session.scalar(select(CostLedger).where(CostLedger.run_id == run_id))
+        assert ledger.actual_usd == 0
+
+
+def test_wall_clock_budget_fails_before_model_call(harness):
+    factory, engine = harness
+    node = activity_node("slow")
+    node["resolved_agent"]["resource_limits"]["max_wall_clock_s"] = 60
+    run_id = create_run(factory, [node])
+    with factory() as session:
+        run = session.scalar(select(Run).where(Run.run_id == run_id))
+        graph = dict(run.graph)
+        graph["limits"] = {"max_cost_usd": 5.0, "max_wall_clock_s": 1}
+        run.graph = graph
+        session.commit()
+    engine.start_run(run_id)
+
+    assert engine.wait_for_terminal(run_id, 3) == "failed"
+    with factory() as session:
+        attempt = session.scalar(select(NodeAttempt).where(NodeAttempt.run_id == run_id))
+        assert attempt.error_class == "budget_exceeded"
+        assert attempt.output_ref is None
+        event = session.scalar(
+            select(Event).where(Event.run_id == run_id, Event.type == "attempt.failed")
+        )
+        assert event.payload["reason"] == "wall_clock_exceeded"
+
+
+def test_tenant_cap_leaves_capacity_for_another_tenant(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        execution_module,
+        "settings",
+        replace(
+            execution_module.settings,
+            tenant_model_concurrency=1,
+            global_model_concurrency=2,
+        ),
+    )
+    database = create_engine(
+        f"sqlite:///{tmp_path / 'fairness.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(database)
+    factory = sessionmaker(bind=database, expire_on_commit=False)
+    engine = LocalEngine(
+        session_factory=factory,
+        artifact_root=tmp_path / "fairness-artifacts",
+        start_reaper=False,
+        max_workers=6,
+    )
+    try:
+        tenant_a = start(
+            factory,
+            engine,
+            [
+                activity_node("a1", policy={"latency_s": 0.6}),
+                activity_node("a2", policy={"latency_s": 0.6}),
+            ],
+            tenant_id="tenant-a",
+        )
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            with factory() as session:
+                first = session.scalar(
+                    select(NodeAttempt).where(
+                        NodeAttempt.run_id == tenant_a, NodeAttempt.node_id == "a1"
+                    )
+                )
+                if first:
+                    break
+            time.sleep(0.01)
+        assert first is not None
+        tenant_b = start(
+            factory,
+            engine,
+            [activity_node("b1", policy={"latency_s": 0.6})],
+            tenant_id="tenant-b",
+        )
+
+        assert engine.wait_for_terminal(tenant_a, 4) == "succeeded"
+        assert engine.wait_for_terminal(tenant_b, 4) == "succeeded"
+        with factory() as session:
+            a1 = session.scalar(
+                select(NodeAttempt).where(
+                    NodeAttempt.run_id == tenant_a, NodeAttempt.node_id == "a1"
+                )
+            )
+            a2 = session.scalar(
+                select(NodeAttempt).where(
+                    NodeAttempt.run_id == tenant_a, NodeAttempt.node_id == "a2"
+                )
+            )
+            b1 = session.scalar(
+                select(NodeAttempt).where(
+                    NodeAttempt.run_id == tenant_b, NodeAttempt.node_id == "b1"
+                )
+            )
+            assert a2.started_at >= a1.finished_at
+            assert b1.started_at < a1.finished_at
+            assert a1.started_at < b1.finished_at
+    finally:
+        engine.close()
+        database.dispose()

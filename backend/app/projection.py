@@ -240,6 +240,10 @@ def rebuild_projection(session: Session, run_id: str) -> dict[str, Any] | None:
         previous_status = status
         if event.type == "run.started":
             started_at = created
+            run.cost_reserved = float(payload.get("cost_reserved", run.cost_reserved) or 0)
+            run.workflow_id = payload.get("workflow_id", run.workflow_id)
+            run.workflow_revision = payload.get("workflow_revision", run.workflow_revision)
+            run.parent_run_id = payload.get("parent_run_id", run.parent_run_id)
         if payload.get("run_status"):
             status = payload["run_status"]
         if event.type == "approval.requested":
@@ -255,7 +259,7 @@ def rebuild_projection(session: Session, run_id: str) -> dict[str, Any] | None:
     run.status = status
     run.started_at = started_at or run.started_at
     run.finished_at = finished_at
-    run.cancel_requested = status == "cancelled" or run.cancel_requested
+    run.cancel_requested = any(event.type == "run.cancelled" for event in events)
     run.last_event_seq = events[-1].seq if events else 0
     run.projection_seq = run.last_event_seq
     run.cost_spent = sum(
