@@ -258,3 +258,31 @@ def test_concurrent_duplicate_launch_replays_one_run(harness: Any) -> None:
     with harness.sessions() as session:
         assert session.scalar(select(func.count(Run.run_id)).where(Run.idempotency_key == "concurrent-launch-key")) == 1
         assert session.scalar(select(func.count(Event.event_id)).where(Event.run_id == run_id, Event.type == "run.created")) == 1
+
+
+def test_concurrent_duplicate_rerun_replays_one_linked_run(harness: Any) -> None:
+    register_agent(harness, "worker", "done")
+    workflow = register_workflow(harness, [{"id": "work", "agent": "worker@1"}], "concurrent-rerun")
+    original_id = launch(harness, workflow, "original-rerun")["run_id"]
+    wait_for(harness, original_id, "succeeded")
+    payload = {"inputs": {"topic": "changed"}}
+    headers = {**OPERATOR, "Idempotency-Key": "concurrent-rerun-key"}
+
+    def submit(_: int) -> Any:
+        return harness.client.post(f"/v1/runs/{original_id}/rerun", headers=headers, json=payload)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        responses = list(pool.map(submit, range(6)))
+    assert [response.status_code for response in responses] == [202] * 6
+    run_ids = {response.json()["run_id"] for response in responses}
+    assert len(run_ids) == 1
+    rerun_id = run_ids.pop()
+    assert rerun_id != original_id
+    assert all(response.json()["parent_run_id"] == original_id for response in responses)
+    replay = harness.client.post(f"/v1/runs/{original_id}/rerun", headers=headers, json=payload)
+    assert replay.status_code == 202
+    assert replay.json()["run_id"] == rerun_id
+    wait_for(harness, rerun_id, "succeeded")
+    with harness.sessions() as session:
+        assert session.scalar(select(func.count(Run.run_id)).where(Run.idempotency_key == "concurrent-rerun-key")) == 1
+        assert session.scalar(select(func.count(Run.run_id)).where(Run.parent_run_id == original_id)) == 1

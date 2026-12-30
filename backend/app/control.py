@@ -416,7 +416,7 @@ class ControlPlane:
         return body
 
     def _existing_run_replay(
-        self, identity: Identity, key: str | None, request_hash: str
+        self, identity: Identity, operation: str, key: str | None, request_hash: str
     ) -> tuple[int, dict[str, Any]] | None:
         if key is None:
             return None
@@ -433,7 +433,7 @@ class ControlPlane:
                 409,
                 "idempotency_conflict",
                 "The idempotency key was already used with a different payload",
-                {"operation": "run.create"},
+                {"operation": operation},
             )
         return 202, self._accepted_run_body(run)
 
@@ -449,16 +449,18 @@ class ControlPlane:
         header_key: str | None,
         operation: str,
     ) -> tuple[int, dict[str, Any]]:
-        key, request_hash = self._key_and_hash(request_payload, header_key)
+        key, payload_hash = self._key_and_hash(request_payload, header_key)
+        # Include the operation so equal rerun inputs for different parents can
+        # never replay each other's run through the tenant-wide key constraint.
+        request_hash = hash_value([operation, payload_hash])
         replay = self._replay(
             self._idempotency_record(identity, operation, key, request_hash)
         )
         if replay:
             return replay
-        if operation == "run.create":
-            existing = self._existing_run_replay(identity, key, request_hash)
-            if existing:
-                return existing
+        existing = self._existing_run_replay(identity, operation, key, request_hash)
+        if existing:
+            return existing
         gateway = self._gateway()
         workflow = self._workflow(identity, workflow_id, revision)
         if parent_run_id is not None:
@@ -524,7 +526,7 @@ class ControlPlane:
             inputs=deepcopy(inputs),
             pinned=pinned,
             graph=graph,
-            idempotency_key=key if operation == "run.create" else None,
+            idempotency_key=key,
             request_hash=request_hash,
             parent_run_id=parent_run_id,
             started_by=identity.actor,
@@ -566,12 +568,11 @@ class ControlPlane:
             self.session.commit()
         except IntegrityError:
             self.session.rollback()
-            if operation == "run.create":
-                # The unique tenant/key constraint elects one winner. Its run is
-                # visible after the loser's constraint wait; replay that run.
-                existing = self._existing_run_replay(identity, key, request_hash)
-                if existing:
-                    return existing
+            # The unique tenant/key constraint elects one winner. Its run is
+            # visible after the loser's constraint wait; replay that run.
+            existing = self._existing_run_replay(identity, operation, key, request_hash)
+            if existing:
+                return existing
             raise
         self._invoke(gateway.start_run, run_id)
         body = self._accepted_run_body(run)
