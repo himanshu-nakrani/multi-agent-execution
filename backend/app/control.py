@@ -36,7 +36,7 @@ from .schemas import (
 from .security import Identity, require_role
 from .validation import GraphValidationError, validate_workflow
 
-TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "expired", "abandoned"})
+TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "expired", "rejected", "abandoned"})
 
 
 def _utcnow() -> datetime:
@@ -890,27 +890,10 @@ class ControlPlane:
                     str(exc.detail.get("message", "The execution engine rejected the decision")),
                 )
             raise
-        self.session.add(
-            Approval(
-                run_id=run.run_id,
-                tenant_id=run.tenant_id,
-                artifact_revision=payload["artifact_revision"],
-                actor=identity.actor,
-                role="reviewer",
-                decision=payload["decision"],
-                accepted=True,
-                expires_at=expires_at,
-            )
-        )
-        self._record_event(
-            run,
-            "approval.accepted",
-            {
-                "actor": identity.actor,
-                "artifact_revision": payload["artifact_revision"],
-                "decision": payload["decision"],
-            },
-        )
+        # The workflow/engine owns the accepted transition and its audit event.
+        # Refresh the projection instead of writing a second transition here.
+        self.session.expire_all()
+        run = self._run(identity, run_id)
         body = {
             "run_id": run_id,
             "status": run.status,
@@ -954,11 +937,8 @@ class ControlPlane:
             return 200, self._cancellation_body(identity, run)
         gateway = self._gateway()
         self._invoke(gateway.cancel, run_id)
-        run.cancel_requested = True
-        run.status = "cancelled"
-        run.finished_at = _utcnow()
-        self._record_event(run, "run.cancelled", {"actor": identity.actor})
-        self.session.commit()
+        self.session.expire_all()
+        run = self._run(identity, run_id)
         body = self._cancellation_body(identity, run)
         self._store_idempotency(identity, operation, key, request_hash, 202, body)
         self.session.commit()
@@ -1020,20 +1000,15 @@ class ControlPlane:
             payload.get("evidence"),
             payload.get("reason"),
         )
-        effect.status = "reconciled" if resolution == "confirmed" else "abandoned"
-        effect.evidence = payload.get("evidence") if resolution == "confirmed" else payload.get("reason")
-        self._record_event(
-            run,
-            "effect.reconciled",
-            {
-                "effect_key": effect.effect_key,
-                "resolution": resolution,
-                "actor": identity.actor,
-                "evidence": payload.get("evidence"),
-                "reason": payload.get("reason"),
-            },
+        self.session.expire_all()
+        run = self._run(identity, run_id)
+        effect = self.session.scalar(
+            select(Effect).where(
+                Effect.tenant_id == identity.tenant_id,
+                Effect.run_id == run_id,
+                Effect.effect_key == payload["effect_key"],
+            )
         )
-        self.session.commit()
         body = {
             "run_id": run_id,
             "status": run.status,

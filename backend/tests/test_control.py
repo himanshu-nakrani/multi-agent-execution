@@ -28,7 +28,8 @@ OBJECT_SCHEMA = {"type": "object", "properties": {}}
 
 
 class FakeGateway:
-    def __init__(self) -> None:
+    def __init__(self, session_factory: sessionmaker[Session]) -> None:
+        self.session_factory = session_factory
         self.start_calls: list[str] = []
         self.decide_calls: list[tuple[str, str, str, str]] = []
         self.cancel_calls: list[str] = []
@@ -37,11 +38,53 @@ class FakeGateway:
     def start_run(self, run_id: str) -> None:
         self.start_calls.append(run_id)
 
+    @staticmethod
+    def _record(session: Session, run: Run, event_type: str) -> None:
+        run.last_event_seq = (run.last_event_seq or 0) + 1
+        session.add(
+            Event(
+                event_id=f"evt-fake-{run.run_id}-{run.last_event_seq}",
+                run_id=run.run_id,
+                tenant_id=run.tenant_id,
+                seq=run.last_event_seq,
+                schema_version=1,
+                type=event_type,
+                trace_id="trace-fake",
+                payload={"run_status": run.status},
+            )
+        )
+
     def decide(self, run_id: str, artifact_revision: str, decision: str, actor: str) -> None:
         self.decide_calls.append((run_id, artifact_revision, decision, actor))
+        with self.session_factory() as session:
+            run = session.get(Run, run_id)
+            expires_at = run.approval_expires_at
+            run.status = "running" if decision == "approve" else "rejected"
+            run.approval_expires_at = None
+            session.add(
+                Approval(
+                    run_id=run_id,
+                    tenant_id=run.tenant_id,
+                    artifact_revision=artifact_revision,
+                    actor=actor,
+                    role="reviewer",
+                    decision=decision,
+                    accepted=True,
+                    expires_at=expires_at,
+                )
+            )
+            self._record(session, run, "approval.decided")
+            session.commit()
 
     def cancel(self, run_id: str) -> None:
         self.cancel_calls.append(run_id)
+        with self.session_factory() as session:
+            run = session.get(Run, run_id)
+            run.cancel_requested = True
+            run.status = "cancelled"
+            run.finished_at = datetime.now(timezone.utc)
+            self._record(session, run, "run.cancelled")
+            session.commit()
 
     def reconcile(
         self,
@@ -52,6 +95,14 @@ class FakeGateway:
         reason: str | None = None,
     ) -> None:
         self.reconcile_calls.append((run_id, effect_key, resolution, evidence, reason))
+        with self.session_factory() as session:
+            run = session.get(Run, run_id)
+            effect = session.scalar(select(Effect).where(Effect.effect_key == effect_key))
+            effect.status = "reconciled" if resolution == "confirmed" else "abandoned"
+            effect.evidence = evidence if resolution == "confirmed" else reason
+            run.status = "running" if resolution == "confirmed" else "abandoned"
+            self._record(session, run, "effect.reconciled")
+            session.commit()
 
     def recover(self) -> None:
         pass
@@ -66,7 +117,7 @@ def env() -> Any:
     )
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
-    gateway = FakeGateway()
+    gateway = FakeGateway(session_factory)
     app = FastAPI()
     app.state.gateway = gateway
     app.include_router(router)
@@ -93,6 +144,7 @@ def register_agent(
     output_schema: dict[str, Any] | None = None,
     tools: list[str] | None = None,
     estimated_cost: float = 0.01,
+    max_wall_clock: int = 60,
     headers: dict[str, str] = AUTHOR_A,
 ) -> Any:
     return env.client.post(
@@ -106,7 +158,7 @@ def register_agent(
             "tool_allowlist": tools or [],
             "resource_limits": {
                 "estimated_cost_usd": estimated_cost,
-                "max_wall_clock_s": 60,
+                "max_wall_clock_s": max_wall_clock,
                 "model": "mock",
                 "tokens_in": 10,
                 "tokens_out": 20,
@@ -417,9 +469,12 @@ def test_exact_decision_is_accepted_and_idempotent(env: Any) -> None:
         (run_id, "art-current", "approve", "reviewer-a")
     ]
     with env.sessions() as session:
-        accepted = session.scalar(select(Approval).where(Approval.run_id == run_id))
-        assert accepted.accepted is True
-        assert accepted.actor == "reviewer-a"
+        accepted = list(session.scalars(select(Approval).where(Approval.run_id == run_id)))
+        assert len(accepted) == 1
+        assert accepted[0].accepted is True
+        assert accepted[0].actor == "reviewer-a"
+        decision_events = list(session.scalars(select(Event).where(Event.run_id == run_id, Event.type == "approval.decided")))
+        assert len(decision_events) == 1
 
 
 def test_self_approval_is_denied_by_default(env: Any) -> None:
@@ -577,7 +632,7 @@ def test_reconciliation_validation_resolution_and_replay(env: Any) -> None:
         assert effect.evidence == "receipt-123"
 
 
-def test_rerun_creates_linked_fresh_run_and_budget_fails_before_dispatch(env: Any) -> None:
+def test_rerun_creates_linked_fresh_run(env: Any) -> None:
     register_agent(env)
     workflow = register_workflow(env, [activity()]).json()
     original_id = create_run(env, workflow["id"], inputs={"version": 1}).json()["run_id"]
@@ -604,11 +659,66 @@ def test_rerun_creates_linked_fresh_run_and_budget_fails_before_dispatch(env: An
     assert new_view["artifact_revision"] is None
     assert new_view["approvals"] == []
 
-    register_agent(env, "expensive", estimated_cost=3.0)
-    expensive_workflow = register_workflow(
-        env, [activity(agent="expensive@1")], name="expensive-workflow"
+
+def test_all_launch_budget_rejections_are_atomic(env: Any) -> None:
+    register_agent(env, "costly", estimated_cost=0.75)
+    cost_workflow = register_workflow(
+        env,
+        [activity("one", agent="costly@1"), activity("two", agent="costly@1")],
+        name="cost-limit",
+        limits={"max_cost_usd": 1.0, "max_wall_clock_s": 90000},
     ).json()
-    rejected = create_run(env, expensive_workflow["id"])
-    assert rejected.status_code == 422
-    assert rejected.json()["detail"]["code"] == "budget_exceeded"
+    cost_rejected = create_run(env, cost_workflow["id"])
+    assert cost_rejected.status_code == 422
+    assert cost_rejected.json()["detail"]["code"] == "budget_exceeded"
+    assert cost_rejected.json()["detail"]["details"]["estimated_cost_usd"] == 1.5
+
+    register_agent(env, "slow", max_wall_clock=120)
+    wall_workflow = register_workflow(
+        env,
+        [activity(agent="slow@1")],
+        name="wall-limit",
+        limits={"max_cost_usd": 2.5, "max_wall_clock_s": 60},
+    ).json()
+    wall_rejected = create_run(env, wall_workflow["id"])
+    assert wall_rejected.status_code == 422
+    assert wall_rejected.json()["detail"]["code"] == "budget_exceeded"
+    with env.sessions() as session:
+        assert list(session.scalars(select(Run))) == []
+    assert env.gateway.start_calls == []
+
+    register_agent(env)
+    existing_workflow = register_workflow(
+        env,
+        [activity()],
+        name="existing-reservation",
+        limits={"max_cost_usd": 60.0, "max_wall_clock_s": 90000},
+    ).json()
+    existing = create_run(env, existing_workflow["id"])
+    assert existing.status_code == 202
+    tenant_workflow = register_workflow(
+        env,
+        [activity()],
+        name="tenant-limit",
+        limits={"max_cost_usd": 50.0, "max_wall_clock_s": 90000},
+    ).json()
+    tenant_rejected = create_run(env, tenant_workflow["id"])
+    assert tenant_rejected.status_code == 422
+    assert tenant_rejected.json()["detail"]["code"] == "budget_exceeded"
+    assert tenant_rejected.json()["detail"]["details"] == {
+        "reserved_usd": 60.0,
+        "requested_usd": 50.0,
+    }
+    with env.sessions() as session:
+        assert len(list(session.scalars(select(Run)))) == 1
+    assert env.gateway.start_calls == [existing.json()["run_id"]]
+
+    # Terminal runs release their reservation and do not block a new launch.
+    with env.sessions() as session:
+        run = session.get(Run, existing.json()["run_id"])
+        run.status = "succeeded"
+        run.finished_at = datetime.now(timezone.utc)
+        session.commit()
+    accepted = create_run(env, tenant_workflow["id"])
+    assert accepted.status_code == 202
     assert len(env.gateway.start_calls) == 2
