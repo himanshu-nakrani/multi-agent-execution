@@ -1,6 +1,6 @@
 PYTHON ?= .venv/bin/python
 
-.PHONY: install test backend frontend
+.PHONY: install test backend worker frontend
 
 install:
 	python3 -m venv .venv
@@ -11,7 +11,10 @@ test:
 	cd backend && ../.venv/bin/python -m pytest
 
 backend:
-	cd backend && ../.venv/bin/uvicorn app.main:app --reload --port 8000
+	cd backend && ../.venv/bin/uvicorn app.main:app --port 8000
+
+worker:
+	cd backend && ../.venv/bin/python -m app.worker
 
 frontend:
 	npm --prefix frontend run dev

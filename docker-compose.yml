@@ -44,7 +44,7 @@ services:
       dockerfile: backend/Dockerfile
     environment:
       DATABASE_URL: postgresql+psycopg://temporal:temporal@postgres:5432/multi_agent
-      EXECUTION_BACKEND: ${EXECUTION_BACKEND:-local}
+      EXECUTION_BACKEND: ${EXECUTION_BACKEND:-temporal}
       TEMPORAL_HOST: temporal:7233
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-multi-agent-execution}
@@ -68,6 +68,30 @@ services:
       timeout: 5s
       retries: 12
       start_period: 10s
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["python", "-m", "app.worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://temporal:temporal@postgres:5432/multi_agent
+      EXECUTION_BACKEND: ${EXECUTION_BACKEND:-temporal}
+      TEMPORAL_HOST: temporal:7233
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-multi-agent-execution}
+      ARTIFACT_ROOT: /data/artifacts
+      APPROVAL_TTL_SECONDS: ${APPROVAL_TTL_SECONDS:-86400}
+      DEMO_AUTH: "true"
+      TENANT_MODEL_CONCURRENCY: "4"
+      GLOBAL_MODEL_CONCURRENCY: "6"
+    volumes:
+      - artifact-data:/data/artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_healthy
 
   frontend:
     build:
