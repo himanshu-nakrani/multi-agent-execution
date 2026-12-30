@@ -31,7 +31,14 @@ from .artifacts import ArtifactStore
 from .config import settings
 from .contracts import derive_effect_key, hash_value
 from .db import SessionLocal
-from .effects import LostAcknowledgement, MockOutbox, WorkerCrash
+from .effects import (
+    LostAcknowledgement,
+    MockOutbox,
+    WorkerCrash,
+    claim_effect,
+    confirm_effect_claim,
+    recover_effect_claim,
+)
 from .models import Approval, CostLedger, Effect, Event, NodeAttempt, Run
 from .projection import TERMINAL_STATES
 
@@ -625,7 +632,7 @@ class LocalEngine:
             input_manifest=manifest,
             output_ref=previous.output_ref if restored_output else None,
             output_hash=previous.output_hash if restored_output else None,
-            output=copy.deepcopy(previous.output) if restored_output else None,
+            output=None,
         )
         session.add(attempt)
         limits = self._resolved_agent(run, node).get("resource_limits") or {}
@@ -915,7 +922,9 @@ class LocalEngine:
                     kind="output",
                 )
                 output_ref, output_hash = artifact.ref, artifact.hash
-            attempt.output = copy.deepcopy(output)
+            # New rows keep blobs only in ArtifactStore; the JSON column is
+            # retained solely for reading legacy checkpoints.
+            attempt.output = None
             attempt.output_ref = output_ref
             attempt.output_hash = output_hash or hash_value(output)
             attempt.status = "succeeded"
@@ -1013,7 +1022,7 @@ class LocalEngine:
                 or run.status != "running"
             ):
                 return False
-            attempt.output = copy.deepcopy(result.output)
+            attempt.output = None
             attempt.output_ref = result.output_ref
             attempt.output_hash = result.output_hash
             self._record_cost(session, run, attempt, result)
@@ -1057,6 +1066,8 @@ class LocalEngine:
 
             cancel_event = self._cancel_event(run_id)
             if restored:
+                if existing_output is None and existing_ref:
+                    existing_output = self.artifact_store.read(str(existing_ref))
                 result = ActivityResult(
                     output=existing_output,
                     output_ref=str(existing_ref),
@@ -1116,6 +1127,7 @@ class LocalEngine:
         lease_id: str,
         result: ActivityResult,
     ) -> None:
+        retry_non_confirmable = False
         with self._run_lock(run_id), self._session() as session:
             run = self._get_run(session, run_id, for_update=True)
             attempt, latest = self._attempt_for_update(session, run, node_id, ordinal, lease_id)
@@ -1138,54 +1150,80 @@ class LocalEngine:
                     Effect.tenant_id == run.tenant_id, Effect.effect_key == key
                 )
             )
-            if effect and effect.status in {"confirmed", "reconciled"}:
-                receipt = {
-                    "effect_key": key,
-                    "receipt_ref": effect.receipt_ref,
-                    "artifact_revision": run.artifact_revision or result.output_hash,
-                    "destination": effect.destination,
-                    "deduplicated": True,
-                }
-            else:
-                if effect and effect.status == "uncertain":
-                    run.status = "needs_reconciliation"
-                    session.commit()
-                    return
-                if effect is None:
-                    effect = Effect(
-                        tenant_id=run.tenant_id,
-                        effect_key=key,
-                        run_id=run.run_id,
-                        node_id=node_id,
-                        destination=spec["destination"],
-                        operation=operation,
-                        status="intended",
-                    )
-                    session.add(effect)
-                    self._append_event(
-                        session,
-                        run,
-                        "effect.intended",
-                        {
-                            "node_id": node_id,
-                            "effect_key": key,
-                            "destination": spec["destination"],
-                            "operation": operation,
-                        },
-                    )
+            if effect is not None and effect.status == "abandoned":
                 session.commit()
-                receipt = None
-
+                return
+            if effect is None:
+                effect = Effect(
+                    tenant_id=run.tenant_id,
+                    effect_key=key,
+                    run_id=run.run_id,
+                    node_id=node_id,
+                    destination=spec["destination"],
+                    operation=operation,
+                    status="intended",
+                )
+                session.add(effect)
+                self._append_event(
+                    session,
+                    run,
+                    "effect.intended",
+                    {
+                        "node_id": node_id,
+                        "effect_key": key,
+                        "destination": spec["destination"],
+                        "operation": operation,
+                    },
+                )
+            retry_non_confirmable = bool(
+                mode == "non_confirmable" and ordinal > 1 and effect.status == "intended"
+            )
             tenant_id = run.tenant_id
             artifact_revision = run.artifact_revision or result.output_hash
             destination = spec["destination"]
+            session.commit()
 
-        if receipt is None and mode == "queryable" and ordinal > 1:
-            receipt = self.outbox.lookup(tenant_id, key, mode=mode)
-        if receipt is None and mode == "non_confirmable" and ordinal > 1:
+        if retry_non_confirmable:
             # An intended non-confirmable effect is never blindly retried.
             self._mark_uncertain(run_id, node_id, ordinal, lease_id, key)
             return
+
+        claim = claim_effect(
+            self.session_factory,
+            tenant_id=tenant_id,
+            run_id=run_id,
+            node_id=node_id,
+            effect_key=key,
+            ordinal=ordinal,
+            lease_id=lease_id,
+            mode=mode,
+        )
+        receipt: dict[str, Any] | None = None
+        if claim.status in {"confirmed", "reconciled"}:
+            receipt = {
+                "effect_key": key,
+                "receipt_ref": claim.receipt_ref,
+                "artifact_revision": artifact_revision,
+                "destination": claim.destination or destination,
+                "deduplicated": True,
+            }
+        elif claim.status == "uncertain":
+            self._mark_uncertain(run_id, node_id, ordinal, lease_id, key)
+            return
+        elif claim.status in {"abandoned", "stale", "missing", "pending"}:
+            return
+        elif claim.status == "duplicate":
+            # A duplicate delivery never crosses the network boundary. A
+            # confirmable destination may already hold the original receipt.
+            if mode in {"dedup", "queryable"}:
+                receipt = self.outbox.lookup(tenant_id, key, mode=mode)
+            if receipt is None:
+                return
+        elif claim.status == "claimed" and mode in {"dedup", "queryable"}:
+            # This also upgrades pre-claim rows left by older workers without
+            # risking a second write during confirmable recovery.
+            receipt = self.outbox.lookup(tenant_id, key, mode=mode)
+
         if receipt is None:
             if self._cancel_event(run_id).is_set():
                 return
@@ -1227,35 +1265,103 @@ class LocalEngine:
             except WorkerCrash:
                 raise
 
-        self._confirm_effect(run_id, key, receipt)
-        self.complete_attempt(run_id, node_id, ordinal, lease_id, result=result)
+        self._confirm_effect(
+            run_id,
+            key,
+            receipt,
+            tenant_id=tenant_id,
+            node_id=node_id,
+            ordinal=ordinal,
+            lease_id=lease_id,
+            result=result,
+        )
 
-    def _confirm_effect(self, run_id: str, key: str, receipt: dict[str, Any]) -> None:
+    def _confirm_effect(
+        self,
+        run_id: str,
+        key: str,
+        receipt: dict[str, Any],
+        *,
+        tenant_id: str,
+        node_id: str,
+        ordinal: int,
+        lease_id: str,
+        result: ActivityResult | None = None,
+    ) -> bool:
         with self._run_lock(run_id), self._session() as session:
+            outcome = confirm_effect_claim(
+                session,
+                tenant_id=tenant_id,
+                run_id=run_id,
+                node_id=node_id,
+                effect_key=key,
+                ordinal=ordinal,
+                lease_id=lease_id,
+                receipt_ref=str(receipt["receipt_ref"]),
+            )
             run = self._get_run(session, run_id, for_update=True)
             effect = session.scalar(
                 select(Effect).where(
-                    Effect.tenant_id == run.tenant_id, Effect.effect_key == key
+                    Effect.tenant_id == tenant_id, Effect.effect_key == key
                 )
             )
             if effect is None:
                 raise ExecutionError(404, "effect_not_found", "Effect not found", {"effect_key": key})
-            if effect.status not in {"confirmed", "reconciled"}:
-                effect.status = "confirmed"
-                effect.receipt_ref = receipt["receipt_ref"]
+            attempt, _ = self._attempt_for_update(session, run, node_id, ordinal, lease_id)
+            if outcome.confirmed:
                 self._append_event(
                     session,
                     run,
                     "effect.confirmed",
                     {
-                        "node_id": effect.node_id,
+                        "node_id": node_id,
                         "effect_key": key,
                         "receipt_ref": effect.receipt_ref,
                         "artifact_revision": receipt.get("artifact_revision"),
                         "deduplicated": bool(receipt.get("deduplicated")),
                     },
                 )
-                session.commit()
+            if outcome.attempt_completed and attempt is not None:
+                # _save_activity_output recorded the first settlement. Keep the
+                # existing completion append separate and never mutate a reservation.
+                self._record_cost(session, run, attempt, result)
+                self._append_event(
+                    session,
+                    run,
+                    "attempt.succeeded",
+                    {
+                        "node_id": node_id,
+                        "ordinal": ordinal,
+                        "lease_id": lease_id,
+                        "output_ref": attempt.output_ref,
+                        "output_hash": attempt.output_hash,
+                    },
+                )
+            if outcome.stale:
+                self._append_event(
+                    session,
+                    run,
+                    "attempt.stale_completion",
+                    {"node_id": node_id, "ordinal": ordinal, "lease_id": lease_id},
+                )
+                if outcome.effect_changed or outcome.attempt_uncertain:
+                    self._append_event(
+                        session,
+                        run,
+                        "effect.uncertain",
+                        {
+                            "node_id": node_id,
+                            "ordinal": ordinal,
+                            "lease_id": lease_id,
+                            "effect_key": key,
+                            "output_ref": attempt.output_ref if attempt else None,
+                            "output_hash": attempt.output_hash if attempt else None,
+                            "stale_confirmation": True,
+                        },
+                    )
+            session.commit()
+        self._signal()
+        return outcome.status in {"confirmed", "reconciled"} and not outcome.stale
 
     def _mark_uncertain(
         self, run_id: str, node_id: str, ordinal: int, lease_id: str, key: str
@@ -1269,15 +1375,24 @@ class LocalEngine:
             )
             if effect is None:
                 raise ExecutionError(404, "effect_not_found", "Effect not found", {"effect_key": key})
+            if effect.status in {"confirmed", "reconciled", "abandoned"}:
+                session.commit()
+                return
             attempt, _ = self._attempt_for_update(session, run, node_id, ordinal, lease_id)
+            changed = effect.status != "uncertain"
             effect.status = "uncertain"
-            if attempt is not None:
+            if attempt is not None and attempt.status == "running":
                 attempt.status = "uncertain"
                 attempt.error_class = "effect_uncertain"
                 attempt.finished_at = datetime.now(timezone.utc)
+                changed = True
             if not run.cancel_requested and run.status not in TERMINAL_STATES:
+                changed = changed or run.status != "needs_reconciliation"
                 run.status = "needs_reconciliation"
                 run.finished_at = None
+            if not changed:
+                session.commit()
+                return
             self._append_event(
                 session,
                 run,
@@ -1361,7 +1476,7 @@ class LocalEngine:
                 ordinal=approval_attempt.ordinal,
                 kind="approval",
             )
-            approval_attempt.output = output
+            approval_attempt.output = None
             approval_attempt.output_ref = artifact.ref
             approval_attempt.output_hash = artifact.hash
             approval_attempt.finished_at = now
@@ -1562,7 +1677,7 @@ class LocalEngine:
                             ordinal=attempt.ordinal,
                             kind="reconciliation",
                         )
-                        attempt.output = output
+                        attempt.output = None
                         attempt.output_ref = artifact.ref
                         attempt.output_hash = artifact.hash
                     attempt.status = "succeeded"
@@ -1639,6 +1754,7 @@ class LocalEngine:
                         continue
                     node = self._node(run, node_id)
                     spec = node.get("effect") or {}
+                    mode = spec.get("mode", "dedup")
                     key = derive_effect_key(
                         run.tenant_id, run_id, node_id, spec.get("operation", "")
                     )
@@ -1647,24 +1763,62 @@ class LocalEngine:
                             Effect.tenant_id == run.tenant_id, Effect.effect_key == key
                         )
                     )
+                    claim_started = bool(effect and effect.status == "started")
                     crash_candidate = bool(
                         spec.get("crash_after_accept")
                         and attempt.output_ref
                         and effect
-                        and effect.status == "intended"
+                        and effect.status in {"intended", "started"}
                     )
                     with self._state_lock:
                         if lease_id in self._active_leases and not crash_candidate:
                             continue
-                    if (
-                        spec.get("mode") == "non_confirmable"
-                        and crash_candidate
+
+                    recovered = None
+                    if claim_started:
+                        recovered = recover_effect_claim(
+                            session,
+                            tenant_id=run.tenant_id,
+                            effect_key=key,
+                            ordinal=ordinal,
+                            lease_id=lease_id,
+                            mode=mode,
+                        )
+                        if not recovered.changed:
+                            session.rollback()
+                            continue
+                        run = self._get_run(session, run_id, for_update=True)
+                        attempt = session.scalar(
+                            select(NodeAttempt).where(
+                                NodeAttempt.run_id == run_id,
+                                NodeAttempt.tenant_id == run.tenant_id,
+                                NodeAttempt.node_id == node_id,
+                                NodeAttempt.ordinal == ordinal,
+                                NodeAttempt.lease_id == lease_id,
+                            )
+                        )
+                        if attempt is None:
+                            session.commit()
+                            continue
+
+                    if (recovered and recovered.status == "uncertain") or (
+                        mode == "non_confirmable" and crash_candidate
                     ):
-                        effect.status = "uncertain"
+                        # Started non-confirmable ownership remains attached to
+                        # the original ordinal/lease as post-accept audit evidence.
+                        effect = session.scalar(
+                            select(Effect).where(
+                                Effect.tenant_id == run.tenant_id,
+                                Effect.effect_key == key,
+                            )
+                        )
+                        if effect is not None:
+                            effect.status = "uncertain"
                         attempt.status = "uncertain"
                         attempt.error_class = "effect_uncertain"
                         attempt.finished_at = datetime.now(timezone.utc)
                         run.status = "needs_reconciliation"
+                        run.finished_at = None
                         self._append_event(
                             session,
                             run,
@@ -1680,6 +1834,8 @@ class LocalEngine:
                             },
                         )
                     else:
+                        # Confirmable recovery clears ownership before the new
+                        # lease claims the intended row and looks up any receipt.
                         attempt.status = "interrupted"
                         attempt.error_class = "worker_interrupted"
                         attempt.finished_at = datetime.now(timezone.utc)

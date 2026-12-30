@@ -95,6 +95,8 @@ class NodeAttempt(Base):
     output_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     output_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     input_manifest: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Legacy inline checkpoint only. New writes store blobs in ArtifactStore
+    # and persist just output_ref/output_hash here.
     output: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     error_class: Mapped[str | None] = mapped_column(String(128), nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -113,6 +115,8 @@ class Effect(Base):
     destination: Mapped[str] = mapped_column(String(128))
     operation: Mapped[str] = mapped_column(String(128))
     status: Mapped[str] = mapped_column(String(32), default="intended")
+    claim_lease_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_ordinal: Mapped[int | None] = mapped_column(Integer, nullable=True)
     receipt_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

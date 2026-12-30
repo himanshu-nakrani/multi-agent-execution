@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .config import settings
@@ -36,3 +36,19 @@ def init_db() -> None:
     from . import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+
+    # create_all does not alter existing tables. Keep this small, idempotent
+    # upgrade beside it so both SQLite and Postgres gain nullable claim ownership.
+    with engine.begin() as connection:
+        columns = {
+            column["name"] for column in inspect(connection).get_columns("effect")
+        }
+        additions = {
+            "claim_lease_id": "VARCHAR(64)",
+            "claim_ordinal": "INTEGER",
+        }
+        for name, column_type in additions.items():
+            if name not in columns:
+                connection.exec_driver_sql(
+                    f"ALTER TABLE effect ADD COLUMN {name} {column_type}"
+                )

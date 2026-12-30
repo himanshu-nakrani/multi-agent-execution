@@ -474,7 +474,7 @@ def test_crash_recovery_dedups_and_does_not_recompute_upstream(harness):
         run.graph = graph
         session.commit()
     engine.start_run(run_id)
-    wait_effect(factory, engine, run_id, "intended")
+    wait_effect(factory, engine, run_id, "started")
     deadline = time.monotonic() + 2
     while outbox_count(factory, run_id) != 1 and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -518,7 +518,7 @@ def test_non_confirmable_crash_recovers_to_reconciliation_then_abandons(harness)
             )
         ],
     )
-    wait_effect(factory, engine, run_id, "intended")
+    wait_effect(factory, engine, run_id, "started")
     deadline = time.monotonic() + 2
     while outbox_count(factory, run_id) != 1 and time.monotonic() < deadline:
         time.sleep(0.01)
