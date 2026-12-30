@@ -92,7 +92,7 @@ def schema_compatibility(producer: Any, consumer: Any, path: str = "output") -> 
     producer_types = _schema_types(producer)
     consumer_types = _schema_types(consumer)
     if producer_types is not None and consumer_types is not None:
-        if not producer_types or not consumer_types or producer_types.isdisjoint(consumer_types):
+        if not producer_types or not consumer_types or not producer_types.issubset(consumer_types):
             errors.append(_schema_error(path, "type_mismatch"))
 
     if "const" in consumer:
@@ -380,7 +380,10 @@ def validate_workflow(
         for node_id in cyclic:
             _issue(issues, node_id, "depends_on", "cycle")
     elif len(node_ids) > 1:
-        width = _parallel_width(node_ids, dependencies)
+        known_dependencies = {
+            node_id: required & seen for node_id, required in dependencies.items()
+        }
+        width = _parallel_width(node_ids, known_dependencies)
         if width > MAX_PARALLEL_BRANCHES:
             _issue(
                 issues,

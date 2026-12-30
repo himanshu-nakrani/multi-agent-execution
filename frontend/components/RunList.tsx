@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listRuns } from "@/lib/api";
 import type { RunSummary } from "@/lib/types";
 import { useToken } from "./TokenProvider";
@@ -12,28 +12,65 @@ export function RunList() {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
+  const generationRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
 
   const load = useCallback(async () => {
+    const generation = ++generationRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const isCurrent = () => generationRef.current === generation && !controller.signal.aborted;
+
     if (!token) {
-      setRuns([]);
+      if (isCurrent()) {
+        inFlightRef.current = false;
+        setRuns([]);
+        setError(null);
+        setLoading(false);
+      }
       return;
     }
-    setLoading(true);
+
+    if (isCurrent()) {
+      inFlightRef.current = true;
+      setLoading(true);
+      setError(null);
+    }
     try {
-      setRuns(await listRuns());
+      const nextRuns = await listRuns({ limit: 100, signal: controller.signal });
+      if (!isCurrent()) return;
+      setRuns(nextRuns);
       setError(null);
     } catch (loadError) {
-      setError(loadError);
+      if (isCurrent()) setError(loadError);
     } finally {
-      setLoading(false);
+      if (isCurrent()) {
+        inFlightRef.current = false;
+        setLoading(false);
+      }
     }
   }, [token]);
 
   useEffect(() => {
+    inFlightRef.current = false;
+    setRuns([]);
+    setError(null);
+    setLoading(false);
     void load();
     if (!token) return;
-    const interval = window.setInterval(() => void load(), 5000);
-    return () => window.clearInterval(interval);
+    const interval = window.setInterval(() => {
+      if (inFlightRef.current) return;
+      void load();
+    }, 5000);
+    return () => {
+      generationRef.current += 1;
+      inFlightRef.current = false;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      window.clearInterval(interval);
+    };
   }, [load, token]);
 
   return (

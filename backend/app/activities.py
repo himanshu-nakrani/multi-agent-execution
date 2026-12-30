@@ -29,6 +29,10 @@ class OutputValidationError(ActivityError):
     error_class = "output_schema_invalid"
 
 
+class InputValidationError(ActivityError):
+    error_class = "input_schema_invalid"
+
+
 class MockActivityFailure(ActivityError):
     error_class = "mock_failure"
 
@@ -121,7 +125,19 @@ class MockADKActivity:
         artifact_store: ArtifactStore,
         declared_tools: list[str] | None = None,
         cancel_event: threading.Event | None = None,
+        input_schema: Any = None,
+        output_schema: Any = None,
     ) -> ActivityResult:
+        effective_input_schema = (
+            resolved_agent.get("input_schema") if input_schema is None else input_schema
+        )
+        effective_output_schema = (
+            resolved_agent.get("output_schema") if output_schema is None else output_schema
+        )
+        if effective_input_schema is None:
+            effective_input_schema = {}
+        if effective_output_schema is None:
+            effective_output_schema = {}
         policy = resolved_agent.get("model_policy") or {}
         allowlist = set(resolved_agent.get("tool_allowlist") or [])
         requested = policy.get("requested_tools") or []
@@ -130,6 +146,12 @@ class MockADKActivity:
         for tool in [*requested, *(declared_tools or [])]:
             if tool not in allowlist:
                 raise ToolNotAllowed(f"tool {tool!r} is not in the pinned allowlist")
+
+        try:
+            Draft202012Validator.check_schema(effective_input_schema)
+            Draft202012Validator(effective_input_schema).validate(input_manifest)
+        except Exception as exc:
+            raise InputValidationError(f"activity input is invalid: {exc}") from exc
 
         latency = float(policy.get("latency_s", 0) or 0)
         if latency < 0:
@@ -149,12 +171,11 @@ class MockADKActivity:
         output = (
             copy.deepcopy(policy["output"])
             if "output" in policy
-            else _schema_example(resolved_agent.get("output_schema") or {})
+            else _schema_example(effective_output_schema)
         )
-        schema = resolved_agent.get("output_schema") or {}
         try:
-            Draft202012Validator.check_schema(schema)
-            Draft202012Validator(schema).validate(output)
+            Draft202012Validator.check_schema(effective_output_schema)
+            Draft202012Validator(effective_output_schema).validate(output)
         except Exception as exc:
             raise OutputValidationError(f"activity output is invalid: {exc}") from exc
 

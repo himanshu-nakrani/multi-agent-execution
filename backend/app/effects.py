@@ -379,6 +379,11 @@ def confirm_effect_claim(
         )
         attempt_completed = completed.rowcount == 1
         if attempt_completed:
+            uncertain_remaining = select(Effect.id).where(
+                Effect.tenant_id == tenant_id,
+                Effect.run_id == run_id,
+                Effect.status == "uncertain",
+            ).exists()
             session.execute(
                 update(Run)
                 .where(
@@ -386,6 +391,7 @@ def confirm_effect_claim(
                     Run.run_id == run_id,
                     Run.cancel_requested.is_(False),
                     Run.status.in_({"running", "needs_reconciliation"}),
+                    ~uncertain_remaining,
                 )
                 .values(status="running", finished_at=None)
             )

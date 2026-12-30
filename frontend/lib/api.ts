@@ -90,6 +90,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       cache: "no-store",
     });
   } catch (error) {
+    if (init.signal?.aborted) throw error;
     throw new ApiError(
       0,
       "network_error",
@@ -141,20 +142,65 @@ export function createRun(run: RunCreation, idempotencyKey: string): Promise<Run
   return post<RunAccepted>("/v1/runs", { ...run, idempotency_key: idempotencyKey }, idempotencyKey);
 }
 
-export async function listRuns(): Promise<RunSummary[]> {
-  const payload = await request<RunSummary[] | { runs?: RunSummary[]; items?: RunSummary[] }>("/v1/runs");
+export async function listRuns(
+  options: { offset?: number; limit?: number; signal?: AbortSignal } = {},
+): Promise<RunSummary[]> {
+  const params = new URLSearchParams();
+  if (options.offset !== undefined) params.set("offset", String(options.offset));
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  const query = params.toString();
+  const payload = await request<RunSummary[] | { runs?: RunSummary[]; items?: RunSummary[] }>(
+    `/v1/runs${query ? `?${query}` : ""}`,
+    { signal: options.signal },
+  );
   return collection(payload, "runs");
 }
 
-export function getRun(runId: string): Promise<RunView> {
-  return request<RunView>(`/v1/runs/${encodeURIComponent(runId)}`);
+export function getRun(runId: string, signal?: AbortSignal): Promise<RunView> {
+  return request<RunView>(`/v1/runs/${encodeURIComponent(runId)}`, { signal });
 }
 
-export async function listEvents(runId: string): Promise<EventView[]> {
+export async function listEvents(
+  runId: string,
+  options: { afterSeq?: number; limit?: number; signal?: AbortSignal } = {},
+): Promise<EventView[]> {
+  const params = new URLSearchParams();
+  if (options.afterSeq !== undefined) params.set("after_seq", String(options.afterSeq));
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  const query = params.toString();
   const payload = await request<EventView[] | { events?: EventView[]; items?: EventView[] }>(
-    `/v1/runs/${encodeURIComponent(runId)}/events`,
+    `/v1/runs/${encodeURIComponent(runId)}/events${query ? `?${query}` : ""}`,
+    { signal: options.signal },
   );
   return collection(payload, "events");
+}
+
+export async function listAllEvents(
+  runId: string,
+  options: { afterSeq?: number; signal?: AbortSignal } = {},
+): Promise<EventView[]> {
+  const pageSize = 500;
+  const events = new Map<number, EventView>();
+  let cursor = options.afterSeq;
+
+  while (true) {
+    const page = await listEvents(runId, {
+      afterSeq: cursor,
+      limit: pageSize,
+      signal: options.signal,
+    });
+    for (const event of page) events.set(event.seq, event);
+    if (page.length < pageSize) break;
+
+    const previousCursor = cursor ?? Number.NEGATIVE_INFINITY;
+    const nextCursor = page.reduce((latest, event) => Math.max(latest, event.seq), previousCursor);
+    if (!Number.isFinite(nextCursor) || nextCursor <= previousCursor) {
+      throw new Error("Event pagination did not advance; the API must return events in seq order");
+    }
+    cursor = nextCursor;
+  }
+
+  return [...events.values()].sort((a, b) => a.seq - b.seq);
 }
 
 export function decide(

@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from .activities import (
@@ -39,6 +39,7 @@ from .effects import (
     confirm_effect_claim,
     recover_effect_claim,
 )
+from .events import append_event
 from .models import Approval, CostLedger, Effect, Event, NodeAttempt, Run
 from .projection import TERMINAL_STATES
 
@@ -201,26 +202,9 @@ class LocalEngine:
     def _append_event(
         self, session: Session, run: Run, event_type: str, payload: dict[str, Any] | None = None
     ) -> Event:
-        seq = (run.last_event_seq or 0) + 1
-        body = dict(payload or {})
-        body.setdefault("run_status", run.status)
-        event = Event(
-            event_id=f"evt_{hash_value([run.run_id, seq])[:32]}",
-            run_id=run.run_id,
-            tenant_id=run.tenant_id,
-            seq=seq,
-            schema_version=1,
-            type=event_type,
-            trace_id=f"trace_{hash_value([run.tenant_id, run.run_id])[:24]}",
-            payload=body,
+        return append_event(
+            session, run, event_type, payload, projection="always"
         )
-        session.add(event)
-        run.last_event_seq = seq
-        # This adapter updates the Run projection and its durable child rows in
-        # the same transaction. Mark the contiguous event folded; a separately
-        # inserted, unprojected event still produces truthful nonzero lag.
-        run.projection_seq = seq
-        return event
 
     @staticmethod
     def _latest_attempts(session: Session, run: Run) -> dict[str, list[NodeAttempt]]:
@@ -244,10 +228,25 @@ class LocalEngine:
             run = self._get_run(session, run_id, for_update=True)
             if run.status != "queued":
                 return
-            run.status = "running"
-            run.started_at = datetime.now(timezone.utc)
-            run.finished_at = None
-            run.cancel_requested = False
+            claimed = session.execute(
+                update(Run)
+                .where(
+                    Run.tenant_id == run.tenant_id,
+                    Run.run_id == run.run_id,
+                    Run.status == "queued",
+                )
+                .values(
+                    status="running",
+                    started_at=datetime.now(timezone.utc),
+                    finished_at=None,
+                    cancel_requested=False,
+                )
+            )
+            if claimed.rowcount != 1:
+                session.rollback()
+                return
+            session.expire_all()
+            run = self._get_run(session, run_id)
             self._append_event(
                 session,
                 run,
@@ -350,7 +349,13 @@ class LocalEngine:
                     session,
                     run,
                     "run.succeeded",
-                    {"completed_nodes": [node["id"] for node in nodes]},
+                    {
+                        "completed_nodes": [
+                            node["id"]
+                            for node in nodes
+                            if latest[node["id"]].status == "succeeded"
+                        ]
+                    },
                 )
                 session.commit()
                 self._signal()
@@ -381,12 +386,26 @@ class LocalEngine:
             if not ready:
                 return
             approval = next((node for node in ready if node.get("type") == "approval"), None)
-            if approval is not None:
+            activities_ready = [
+                node for node in ready if node.get("type") != "approval"
+            ]
+            attempts_running = any(
+                attempt.status == "running"
+                for rows in grouped.values()
+                for attempt in rows
+            )
+            if approval is not None and not attempts_running and not activities_ready:
                 self._begin_approval_locked(session, run, approval, grouped, latest)
                 session.commit()
                 self._signal()
                 return
 
+            # An approval is a join for the whole run, not just its declared
+            # dependencies. Dispatch independent work first and reconsider the
+            # approval after every outstanding attempt has finished.
+            ready = activities_ready
+            if not ready:
+                return
             dispatches: list[tuple[str, str, int, str, tuple[Any, ...], bool]] = []
             for node in ready:
                 allowed, reason, details, estimate = self._budget_gate(session, run, node)
@@ -688,15 +707,20 @@ class LocalEngine:
             ordinal=ordinal,
             kind="input",
         )
-        dependency_hashes = [
-            latest[dep].output_hash
-            for dep in (node.get("depends_on") or [])
-            if dep in latest and latest[dep].output_hash
+        dependencies = [
+            *(node.get("depends_on") or []),
+            *(node.get("optional_depends_on") or []),
         ]
+        dependency_inputs = {
+            dependency: reference_manifest[dependency] for dependency in dependencies
+        }
+        only_dependency = dependency_inputs.get(dependencies[0]) if len(dependencies) == 1 else None
         artifact_revision = (
-            dependency_hashes[0]
-            if len(dependency_hashes) == 1
-            else hash_value({"input_ref": input_artifact.ref, "dependencies": dependency_hashes})
+            only_dependency["output_hash"]
+            if only_dependency is not None and only_dependency.get("output_hash")
+            else hash_value(
+                {"input_ref": input_artifact.ref, "dependencies": dependency_inputs}
+            )
         )
         ttl = int(
             (run.pinned.get("policies") or {}).get(
@@ -1089,6 +1113,8 @@ class LocalEngine:
                     artifact_store=self.artifact_store,
                     declared_tools=node.get("tools") or [],
                     cancel_event=cancel_event,
+                    input_schema=node.get("input_schema"),
+                    output_schema=node.get("output_schema"),
                 )
             if not node.get("effect"):
                 self.complete_attempt(
@@ -1225,8 +1251,9 @@ class LocalEngine:
             receipt = self.outbox.lookup(tenant_id, key, mode=mode)
 
         if receipt is None:
-            if self._cancel_event(run_id).is_set():
-                return
+            # Cancellation may win the race after the database claim. The
+            # claimed delivery must still be looked up/published and confirmed
+            # (or marked uncertain), never left stranded in ``started``.
             try:
                 receipt = self.outbox.publish(
                     tenant_id=tenant_id,
@@ -1273,7 +1300,6 @@ class LocalEngine:
             node_id=node_id,
             ordinal=ordinal,
             lease_id=lease_id,
-            result=result,
         )
 
     def _confirm_effect(
@@ -1286,7 +1312,6 @@ class LocalEngine:
         node_id: str,
         ordinal: int,
         lease_id: str,
-        result: ActivityResult | None = None,
     ) -> bool:
         with self._run_lock(run_id), self._session() as session:
             outcome = confirm_effect_claim(
@@ -1322,9 +1347,9 @@ class LocalEngine:
                     },
                 )
             if outcome.attempt_completed and attempt is not None:
-                # _save_activity_output recorded the first settlement. Keep the
-                # existing completion append separate and never mutate a reservation.
-                self._record_cost(session, run, attempt, result)
+                # _save_activity_output settles actual cost when the activity
+                # finishes, including attempts whose effects later become
+                # uncertain. Confirmation only completes the attempt.
                 self._append_event(
                     session,
                     run,
@@ -1410,12 +1435,39 @@ class LocalEngine:
         self._signal()
 
     def decide(
-        self, run_id: str, artifact_revision: str, decision: str, actor: str
+        self,
+        run_id: str,
+        artifact_revision: str,
+        decision: str,
+        actor: str,
+        *,
+        request_id: str | None = None,
     ) -> None:
         if decision not in {"approve", "reject"}:
             raise ExecutionError(422, "invalid_decision", "Decision must be approve or reject")
         with self._run_lock(run_id), self._session() as session:
             run = self._get_run(session, run_id, for_update=True)
+            previous_decisions = list(
+                session.scalars(
+                    select(Approval).where(
+                        Approval.run_id == run.run_id,
+                        Approval.tenant_id == run.tenant_id,
+                        Approval.artifact_revision == artifact_revision,
+                        Approval.accepted.is_(True),
+                    )
+                )
+            )
+            if any(
+                approval.actor == actor and approval.decision == decision
+                for approval in previous_decisions
+            ):
+                return
+            if previous_decisions:
+                raise ExecutionError(
+                    409,
+                    "approval_already_decided",
+                    "The approval artifact already has a different accepted decision",
+                )
             if run.status == "expired":
                 raise ExecutionError(409, "approval_expired", "The approval wait has expired")
             if run.status != "waiting_for_approval":
@@ -1607,7 +1659,7 @@ class LocalEngine:
             },
         )
 
-    def cancel(self, run_id: str) -> None:
+    def cancel(self, run_id: str, *, request_id: str | None = None) -> None:
         with self._run_lock(run_id), self._session() as session:
             run = self._get_run(session, run_id, for_update=True)
             if run.status == "cancelled" and run.cancel_requested:
@@ -1626,6 +1678,9 @@ class LocalEngine:
         resolution: str,
         evidence: str | None = None,
         reason: str | None = None,
+        *,
+        actor: str | None = None,
+        request_id: str | None = None,
     ) -> None:
         if resolution not in {"confirmed", "abandoned"}:
             raise ExecutionError(422, "invalid_resolution", "Resolution must be confirmed or abandoned")
@@ -1640,10 +1695,21 @@ class LocalEngine:
             )
             if effect is None:
                 raise ExecutionError(404, "effect_not_found", "Effect not found", {"effect_key": effect_key})
-            if effect.status == "reconciled" and resolution == "confirmed":
-                return
-            if effect.status == "abandoned" and resolution == "abandoned":
-                return
+            current_resolution = (
+                "confirmed"
+                if effect.status in {"confirmed", "reconciled"}
+                else "abandoned"
+                if effect.status == "abandoned"
+                else None
+            )
+            if current_resolution is not None:
+                if current_resolution == resolution:
+                    return
+                raise ExecutionError(
+                    409,
+                    "effect_already_resolved",
+                    "The effect already has a different resolution",
+                )
             if effect.status != "uncertain":
                 raise ExecutionError(
                     409, "effect_not_uncertain", "Only an uncertain effect can be reconciled"
@@ -1683,8 +1749,19 @@ class LocalEngine:
                     attempt.status = "succeeded"
                     attempt.error_class = None
                     attempt.finished_at = now
-                    run.status = "running"
-                    run.finished_at = None
+                if not run.cancel_requested and run.status not in TERMINAL_STATES:
+                    uncertain_remaining = session.scalar(
+                        select(Effect.id)
+                        .where(
+                            Effect.run_id == run_id,
+                            Effect.tenant_id == run.tenant_id,
+                            Effect.status == "uncertain",
+                        )
+                        .limit(1)
+                    )
+                    if uncertain_remaining is None:
+                        run.status = "running"
+                        run.finished_at = None
                 self._append_event(
                     session,
                     run,
@@ -1693,6 +1770,7 @@ class LocalEngine:
                         "node_id": effect.node_id,
                         "effect_key": effect_key,
                         "resolution": resolution,
+                        "actor": actor,
                         "receipt_ref": effect.receipt_ref,
                         "evidence_hash": hash_value(evidence) if evidence else None,
                         "output_ref": attempt.output_ref if attempt else None,
@@ -1718,6 +1796,7 @@ class LocalEngine:
                         "node_id": effect.node_id,
                         "effect_key": effect_key,
                         "resolution": resolution,
+                        "actor": actor,
                         "reason_hash": hash_value(reason) if reason else None,
                     },
                 )
@@ -1732,6 +1811,15 @@ class LocalEngine:
                 candidates = list(
                     session.scalars(
                         select(NodeAttempt).where(NodeAttempt.status == "running")
+                    )
+                )
+                no_attempts = ~select(NodeAttempt.lease_id).where(
+                    NodeAttempt.run_id == Run.run_id,
+                    NodeAttempt.tenant_id == Run.tenant_id,
+                ).exists()
+                queued_run_ids = list(
+                    session.scalars(
+                        select(Run.run_id).where(Run.status == "queued", no_attempts)
                     )
                 )
                 identities = [
@@ -1854,6 +1942,8 @@ class LocalEngine:
                             },
                         )
                     session.commit()
+            for queued_run_id in queued_run_ids:
+                self.start_run(queued_run_id)
         self._signal()
 
     def wait_for_terminal(self, run_id: str, timeout: float = 10) -> str | None:

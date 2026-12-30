@@ -286,8 +286,9 @@ def activity_error_info(exc: BaseException) -> dict[str, Any]:
     detail = details[0] if details and isinstance(details[0], dict) else {}
     return {
         "error_class": str(
-            getattr(cause, "type", None)
-            or detail.get("error_class")
+            detail.get("error_class")
+            or detail.get("code")
+            or getattr(cause, "type", None)
             or cause.__class__.__name__
             or "activity_failed"
         )[:128],
@@ -319,6 +320,12 @@ class ExecutionWorkflow:
         self._reconciliations: list[dict[str, Any]] = []
         self._observations: dict[str, dict[str, Any]] = {}
         self._seen_requests: set[str] = set()
+        self._request_hashes: dict[str, str] = {}
+        self._request_conflicts: dict[tuple[str, str], dict[str, Any]] = {}
+        self._retry_requests: dict[
+            str, tuple[list[dict[str, Any]], dict[str, Any]]
+        ] = {}
+        self._duplicate_requests: set[str] = set()
         self._cancel_requested = False
         self._approval: dict[str, Any] | None = None
         self._reconciliation: dict[str, Any] | None = None
@@ -341,25 +348,100 @@ class ExecutionWorkflow:
         self._enqueue(self._reconciliations, payload)
 
     @workflow.query(name=OBSERVATION_QUERY)
-    def observation(self, request_id: str) -> dict[str, Any]:
+    def observation(
+        self, request_id: str, request_hash: str | None = None
+    ) -> dict[str, Any]:
+        if request_hash is not None:
+            conflict = self._request_conflicts.get((request_id, request_hash))
+            if conflict is not None:
+                return copy.deepcopy(conflict)
+            known_hash = self._request_hashes.get(request_id)
+            if known_hash is not None and known_hash != request_hash:
+                return copy.deepcopy(self._conflict_observation(request_id))
         return copy.deepcopy(
-            self._observations.get(request_id, {"state": "pending", "request_id": request_id})
+            self._observations.get(
+                request_id,
+                {
+                    "state": "pending",
+                    "request_id": request_id,
+                    "seen": request_id in self._seen_requests,
+                },
+            )
         )
+
+    @staticmethod
+    def _conflict_observation(request_id: str) -> dict[str, Any]:
+        return {
+            "state": "completed",
+            "request_id": request_id,
+            "accepted": False,
+            "status_code": 409,
+            "code": "idempotency_conflict",
+            "message": "The request ID was already used with a different payload",
+            "details": None,
+        }
 
     def _enqueue(self, queue: list[dict[str, Any]], payload: dict[str, Any]) -> None:
         request_id = str(payload.get("request_id") or "")
-        if not request_id or request_id in self._seen_requests:
+        if not request_id:
+            return
+        request_hash = str(payload.get("request_hash") or hash_value(payload))
+        if request_id in self._seen_requests:
+            known_hash = self._request_hashes.get(request_id, request_hash)
+            if known_hash != request_hash:
+                self._request_conflicts[(request_id, request_hash)] = (
+                    self._conflict_observation(request_id)
+                )
+                return
+            if request_id in self._observations:
+                return
+            retry = self._retry_requests.pop(request_id, None)
+            if retry is not None:
+                retry_queue, pending = retry
+                retry_queue.append(copy.deepcopy(pending))
+                self._duplicate_requests.discard(request_id)
+            else:
+                # Remember a duplicate that arrives while the original is
+                # queued or in flight. A transient failure can then retry once
+                # immediately instead of waiting for a third signal.
+                self._duplicate_requests.add(request_id)
             return
         self._seen_requests.add(request_id)
+        self._request_hashes[request_id] = request_hash
         queue.append(copy.deepcopy(payload))
 
     def _complete(self, request_id: str, *, accepted: bool, **values: Any) -> None:
+        self._retry_requests.pop(request_id, None)
+        self._duplicate_requests.discard(request_id)
+        if request_id in self._observations:
+            return
         self._observations[request_id] = {
             "state": "completed",
             "request_id": request_id,
             "accepted": accepted,
             **copy.deepcopy(values),
         }
+
+    def _retry_later(
+        self,
+        request_id: str,
+        queue: list[dict[str, Any]],
+        payload: dict[str, Any],
+    ) -> None:
+        self._retry_requests[request_id] = (queue, payload)
+        if request_id in self._duplicate_requests:
+            self._duplicate_requests.discard(request_id)
+            retry_queue, pending = self._retry_requests.pop(request_id)
+            retry_queue.append(copy.deepcopy(pending))
+
+    def _with_request_fingerprint(
+        self, payload: dict[str, Any], request_id: str
+    ) -> dict[str, Any]:
+        body = copy.deepcopy(payload)
+        body.pop("request_hash", None)
+        body["request_id"] = request_id
+        body["request_hash"] = hash_value(body)
+        return body
 
     def _reject_observation(self, payload: dict[str, Any], error: dict[str, Any]) -> None:
         self._complete(
@@ -720,32 +802,37 @@ class ExecutionWorkflow:
                         now=workflow.now(),
                         expires_at=expires_at,
                     )
-                    if error:
-                        if error["code"] == "approval_expired":
-                            await self._activity(
-                                EXPIRE_APPROVAL_ACTIVITY,
-                                {**self._identity(), **self._approval_payload()},
-                                node=node,
-                                request_id=request_id,
-                            )
-                            self._reject_observation(payload, error)
-                            return {"status": "expired"}
+                    if error and error["code"] != "approval_expired":
                         self._reject_observation(payload, error)
                         continue
+                    decision_payload = self._with_request_fingerprint(
+                        {
+                            **self._identity(),
+                            **self._approval_payload(),
+                            "decision": payload["decision"],
+                            "actor": str(payload.get("actor") or ""),
+                        },
+                        request_id,
+                    )
                     try:
+                        # Dispatch even after local expiry: a committed activity
+                        # retry must get its original result before expiry wins.
                         decided = await self._activity(
                             DECIDE_ACTIVITY,
-                            {
-                                **self._identity(),
-                                **self._approval_payload(),
-                                "decision": payload["decision"],
-                                "actor": str(payload.get("actor") or ""),
-                            },
+                            decision_payload,
                             node=node,
                             request_id=request_id,
                         )
                     except Exception as exc:
-                        self._reject_observation(payload, activity_error_info(exc))
+                        error = activity_error_info(exc)
+                        if int(error.get("status_code", 500) or 500) >= 500:
+                            self._retry_later(request_id, self._decisions, payload)
+                            continue
+                        self._reject_observation(payload, error)
+                        if error.get("code") == "approval_expired":
+                            expired = await self._expire_approval(node, request_id)
+                            if expired.get("status") == "expired":
+                                return {"status": "expired"}
                         continue
                     self._complete(
                         request_id,
@@ -768,12 +855,8 @@ class ExecutionWorkflow:
                     continue
                 remaining = (expires_at - workflow.now()).total_seconds()
                 if remaining <= 0:
-                    await self._activity(
-                        EXPIRE_APPROVAL_ACTIVITY,
-                        {**self._identity(), **self._approval_payload()},
-                        node=node,
-                    )
-                    return {"status": "expired"}
+                    expired = await self._expire_approval(node)
+                    return {"status": str(expired.get("status") or "expired")}
                 try:
                     await workflow.wait_condition(
                         lambda: self._has_signals(),
@@ -781,12 +864,8 @@ class ExecutionWorkflow:
                         timeout_summary=f"approval:{node['id']}",
                     )
                 except asyncio.TimeoutError:
-                    await self._activity(
-                        EXPIRE_APPROVAL_ACTIVITY,
-                        {**self._identity(), **self._approval_payload()},
-                        node=node,
-                    )
-                    return {"status": "expired"}
+                    expired = await self._expire_approval(node)
+                    return {"status": str(expired.get("status") or "expired")}
         finally:
             self._approval = None
 
@@ -799,6 +878,19 @@ class ExecutionWorkflow:
             "artifact_revision": self._approval["artifact_revision"],
             "expires_at": _iso(self._approval["expires_at"]),
         }
+
+    async def _expire_approval(
+        self, node: dict[str, Any], request_id: str = ""
+    ) -> dict[str, Any]:
+        payload = {**self._identity(), **self._approval_payload()}
+        if request_id:
+            payload = self._with_request_fingerprint(payload, request_id)
+        return await self._activity(
+            EXPIRE_APPROVAL_ACTIVITY,
+            payload,
+            node=node,
+            request_id=request_id,
+        )
 
     def _reject_misplaced_signals(self) -> None:
         while self._decisions and not self._approval:
@@ -852,24 +944,33 @@ class ExecutionWorkflow:
                 {"status_code": 422, "code": "invalid_reconciliation", "message": "Abandoned effects require a reason"},
             )
             return None
+        resolve_payload = self._with_request_fingerprint(
+            {
+                **self._identity(),
+                "node_id": current["node_id"],
+                "effect_key": current["effect_key"],
+                "agent_result": current["result"],
+                "resolution": resolution,
+                "evidence": payload.get("evidence"),
+                "reason": payload.get("reason"),
+                "actor": str(payload.get("actor") or ""),
+                "terminal_status": self._terminal_request,
+            },
+            request_id,
+        )
         try:
             resolved = await self._activity(
                 RESOLVE_EFFECT_ACTIVITY,
-                {
-                    **self._identity(),
-                    "node_id": current["node_id"],
-                    "effect_key": current["effect_key"],
-                    "agent_result": current["result"],
-                    "resolution": resolution,
-                    "evidence": payload.get("evidence"),
-                    "reason": payload.get("reason"),
-                    "terminal_status": self._terminal_request,
-                },
+                resolve_payload,
                 node=current["result"].get("node"),
                 request_id=request_id,
             )
         except Exception as exc:
-            self._reject_observation(payload, activity_error_info(exc))
+            error = activity_error_info(exc)
+            if int(error.get("status_code", 500) or 500) >= 500:
+                self._retry_later(request_id, self._reconciliations, payload)
+            else:
+                self._reject_observation(payload, error)
             return None
         self._complete(
             request_id,
@@ -905,7 +1006,13 @@ class ExecutionWorkflow:
     ) -> dict[str, Any] | None:
         self._terminal_request = status
         if status == "cancelled":
-            await self._activity(CANCEL_ACTIVITY, self._identity())
+            request_id = str(self._cancels[0].get("request_id") or "") if self._cancels else ""
+            payload = self._identity()
+            if request_id:
+                payload = self._with_request_fingerprint(payload, request_id)
+            await self._activity(
+                CANCEL_ACTIVITY, payload, request_id=request_id
+            )
         else:
             await self._activity(
                 FINISH_ACTIVITY,
@@ -1105,39 +1212,65 @@ class TemporalGateway:
 
         self._call(start, timeout=15)
 
-    def decide(self, run_id: str, artifact_revision: str, decision: str, actor: str) -> None:
+    def decide(
+        self,
+        run_id: str,
+        artifact_revision: str,
+        decision: str,
+        actor: str,
+        *,
+        request_id: str | None = None,
+    ) -> None:
         run = self._run_snapshot(run_id)
-        if run["status"] == "expired":
-            raise GatewayError(409, "approval_expired", "The approval wait has expired")
-        if run["status"] != "waiting_for_approval":
-            raise GatewayError(409, "approval_not_waiting", "The run is not waiting for approval")
         expires_at = run["approval_expires_at"]
-        if expires_at is not None:
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-            if datetime.now(timezone.utc) >= expires_at:
-                raise GatewayError(409, "approval_expired", "The approval wait has expired")
-        error = decision_error(
-            {"artifact_revision": artifact_revision, "decision": decision},
-            artifact_revision=str(run["artifact_revision"] or ""),
-            now=datetime.now(timezone.utc),
-            expires_at=expires_at or datetime.max.replace(tzinfo=timezone.utc),
-        )
-        if error:
-            raise GatewayError(
-                int(error["status_code"]), error["code"], error["message"], error.get("details")
+        validation_error: GatewayError | None = None
+        if run["status"] == "expired":
+            validation_error = GatewayError(
+                409, "approval_expired", "The approval wait has expired"
             )
+        elif run["status"] != "waiting_for_approval":
+            validation_error = GatewayError(
+                409, "approval_not_waiting", "The run is not waiting for approval"
+            )
+        else:
+            if expires_at is not None:
+                if expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) >= expires_at:
+                    validation_error = GatewayError(
+                        409, "approval_expired", "The approval wait has expired"
+                    )
+            if validation_error is None:
+                error = decision_error(
+                    {"artifact_revision": artifact_revision, "decision": decision},
+                    artifact_revision=str(run["artifact_revision"] or ""),
+                    now=datetime.now(timezone.utc),
+                    expires_at=expires_at or datetime.max.replace(tzinfo=timezone.utc),
+                )
+                if error:
+                    validation_error = GatewayError(
+                        int(error["status_code"]),
+                        error["code"],
+                        error["message"],
+                        error.get("details"),
+                    )
+        if validation_error is not None and request_id is None:
+            raise validation_error
         self._signal_and_wait(
             run_id,
             DECISION_SIGNAL,
             {"artifact_revision": artifact_revision, "decision": decision, "actor": actor},
+            request_id=request_id,
+            new_request_error=validation_error,
         )
 
-    def cancel(self, run_id: str) -> None:
+    def cancel(self, run_id: str, *, request_id: str | None = None) -> None:
         run = self._run_snapshot(run_id)
-        if run["cancel_requested"] or run["status"] in TERMINAL_STATES:
+        if request_id is None and (
+            run["cancel_requested"] or run["status"] in TERMINAL_STATES
+        ):
             return
-        self._signal_and_wait(run_id, CANCEL_SIGNAL, {})
+        self._signal_and_wait(run_id, CANCEL_SIGNAL, {}, request_id=request_id)
 
     def reconcile(
         self,
@@ -1146,6 +1279,9 @@ class TemporalGateway:
         resolution: str,
         evidence: str | None = None,
         reason: str | None = None,
+        *,
+        actor: str | None = None,
+        request_id: str | None = None,
     ) -> None:
         from .models import Effect
 
@@ -1163,12 +1299,13 @@ class TemporalGateway:
             raise GatewayError(422, "invalid_reconciliation", "Confirmed effects require evidence")
         if resolution == "abandoned" and not reason:
             raise GatewayError(422, "invalid_reconciliation", "Abandoned effects require a reason")
-        if status in {"confirmed", "reconciled"} and resolution == "confirmed":
-            return
-        if status == "abandoned" and resolution == "abandoned":
-            return
-        if status != "uncertain":
-            raise GatewayError(409, "effect_not_uncertain", "Only an uncertain effect can be reconciled")
+        if request_id is None:
+            if status in {"confirmed", "reconciled"} and resolution == "confirmed":
+                return
+            if status == "abandoned" and resolution == "abandoned":
+                return
+            if status != "uncertain":
+                raise GatewayError(409, "effect_not_uncertain", "Only an uncertain effect can be reconciled")
         self._signal_and_wait(
             run_id,
             RECONCILE_SIGNAL,
@@ -1177,33 +1314,69 @@ class TemporalGateway:
                 "resolution": resolution,
                 "evidence": evidence,
                 "reason": reason,
+                "actor": str(actor or ""),
             },
+            request_id=request_id,
         )
 
-    def _signal_and_wait(self, run_id: str, signal: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _signal_and_wait(
+        self,
+        run_id: str,
+        signal: str,
+        payload: dict[str, Any],
+        *,
+        request_id: str | None = None,
+        new_request_error: GatewayError | None = None,
+    ) -> dict[str, Any]:
         import uuid
 
-        request_id = uuid.uuid4().hex
-        body = {**payload, "request_id": request_id}
+        stable_request = request_id is not None
+        if stable_request:
+            request_id = str(request_id)
+            if not 1 <= len(request_id) <= 128:
+                raise GatewayError(
+                    422, "invalid_request_id", "Request IDs must contain 1-128 characters"
+                )
+        else:
+            request_id = uuid.uuid4().hex
+        request_hash = hash_value([run_id, signal, payload])
+        body = {
+            **payload,
+            "request_id": request_id,
+            "request_hash": request_hash,
+        }
 
         async def signal_and_observe(client: Any) -> dict[str, Any]:
             from temporalio.service import RPCError, RPCStatusCode
 
             handle = client.get_workflow_handle(run_id)
-            await handle.signal(signal, arg=body, rpc_timeout=timedelta(seconds=10))
-            deadline = time.monotonic() + self._observation_timeout
-            while True:
+
+            async def query_observation() -> dict[str, Any]:
                 try:
-                    observed = await handle.query(
+                    return await handle.query(
                         OBSERVATION_QUERY,
-                        arg=request_id,
+                        args=[request_id, request_hash],
                         result_type=dict,
                         rpc_timeout=timedelta(seconds=5),
                     )
                 except RPCError as exc:
-                    if exc.status not in {RPCStatusCode.UNAVAILABLE, RPCStatusCode.DEADLINE_EXCEEDED}:
+                    if exc.status not in {
+                        RPCStatusCode.UNAVAILABLE,
+                        RPCStatusCode.DEADLINE_EXCEEDED,
+                    }:
                         raise
-                    observed = {"state": "pending"}
+                    return {"state": "pending"}
+
+            if stable_request:
+                observed = await query_observation()
+                if observed.get("state") == "completed":
+                    return observed
+                if new_request_error is not None and not observed.get("seen", False):
+                    raise new_request_error
+            await handle.signal(signal, arg=body, rpc_timeout=timedelta(seconds=10))
+            deadline = time.monotonic() + self._observation_timeout
+            while True:
+                observed = await query_observation()
                 if observed.get("state") == "completed":
                     return observed
                 if time.monotonic() >= deadline:
@@ -1226,12 +1399,25 @@ class TemporalGateway:
         return observed
 
     def recover(self) -> None:
-        """Connect only; Temporal replays persisted histories when workers return."""
+        """Restart every queued run; Temporal workflow IDs deduplicate racers."""
 
-        async def connected(client: Any) -> None:
-            return None
+        from sqlalchemy import select
 
-        self._call(connected, timeout=15)
+        from .models import Run
+
+        # The scan transaction is closed before any network RPC. Concurrent
+        # recoverers may select the same IDs; start_run relies on workflow-ID
+        # conflict handling rather than holding a database claim across RPC.
+        with self._session_factory() as session:
+            run_ids = list(
+                session.scalars(
+                    select(Run.run_id)
+                    .where(Run.status == "queued")
+                    .order_by(Run.created_at, Run.run_id)
+                )
+            )
+        for run_id in run_ids:
+            self.start_run(run_id)
 
     def close(self) -> None:
         if self._closed:

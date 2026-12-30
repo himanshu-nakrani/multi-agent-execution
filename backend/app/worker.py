@@ -10,12 +10,14 @@ import asyncio
 import contextvars
 import copy
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from temporalio import activity
 from temporalio.client import Client
@@ -33,8 +35,10 @@ from .effects import (
     WorkerCrash,
     claim_effect,
     confirm_effect_claim,
+    recover_effect_claim,
 )
-from .models import Approval, CostLedger, Effect, Event, NodeAttempt, Run
+from .events import append_event
+from .models import Approval, CostLedger, Effect, Event, IdempotencyRecord, NodeAttempt, Run
 from .temporal import (
     AGENT_ACTIVITY,
     BEGIN_APPROVAL_ACTIVITY,
@@ -54,6 +58,8 @@ from .temporal import (
 TERMINAL_STATES = frozenset(
     {"succeeded", "failed", "cancelled", "expired", "rejected", "abandoned"}
 )
+DUPLICATE_CLAIM_TIMEOUT_SECONDS = 5.0
+DUPLICATE_CLAIM_POLL_SECONDS = 0.02
 
 
 def _now() -> datetime:
@@ -167,36 +173,99 @@ class TemporalActivities:
         event_type: str,
         payload: dict[str, Any] | None = None,
     ) -> Event:
-        largest = session.scalar(
-            select(func.max(Event.seq)).where(
-                Event.tenant_id == run.tenant_id,
-                Event.run_id == run.run_id,
-            )
-        ) or 0
-        seq = max(int(largest), int(run.last_event_seq or 0)) + 1
-        body = copy.deepcopy(payload or {})
-        body.setdefault("run_status", run.status)
-        trace_id = session.scalar(
-            select(Event.trace_id)
-            .where(Event.tenant_id == run.tenant_id, Event.run_id == run.run_id)
-            .order_by(Event.seq)
-            .limit(1)
-        ) or f"trace_{hash_value([run.tenant_id, run.run_id])[:24]}"
-        event = Event(
-            event_id=f"evt_{hash_value([run.run_id, seq])[:32]}",
-            run_id=run.run_id,
-            tenant_id=run.tenant_id,
-            seq=seq,
-            schema_version=1,
-            type=event_type,
-            trace_id=trace_id,
-            payload=body,
+        return append_event(
+            session,
+            run,
+            event_type,
+            payload,
+            projection="contiguous",
         )
-        session.add(event)
-        run.last_event_seq = seq
-        projected = int(run.projection_seq or 0)
-        run.projection_seq = seq if projected >= seq - 1 else projected
-        return event
+
+    @staticmethod
+    def _activity_request(
+        payload: dict[str, Any], activity_name: str
+    ) -> tuple[str, str]:
+        body = {
+            key: copy.deepcopy(value)
+            for key, value in payload.items()
+            if key not in {"request_id", "request_hash"}
+        }
+        request_id = str(payload.get("request_id") or "")
+        if not request_id:
+            legacy = hash_value(
+                [
+                    payload.get("tenant_id"),
+                    activity_name,
+                    payload.get("run_id"),
+                    hash_value(body),
+                ]
+            )
+            request_id = f"legacy_{legacy[:32]}"
+        if not 1 <= len(request_id) <= 128:
+            _reject(422, "invalid_request_id", "Request IDs must contain 1-128 characters")
+        fingerprint = hash_value({**body, "request_id": request_id})
+        supplied = str(payload.get("request_hash") or "")
+        if supplied and supplied != fingerprint:
+            _reject(
+                409,
+                "idempotency_conflict",
+                "The request ID was already used with a different payload",
+                details={"operation": activity_name},
+            )
+        return request_id, fingerprint
+
+    def _activity_replay(
+        self,
+        session: Session,
+        payload: dict[str, Any],
+        activity_name: str,
+    ) -> tuple[str, str, dict[str, Any] | None]:
+        request_id, fingerprint = self._activity_request(payload, activity_name)
+        operation = f"temporal.activity:{activity_name}"
+        record = session.scalar(
+            select(IdempotencyRecord).where(
+                IdempotencyRecord.tenant_id == payload["tenant_id"],
+                IdempotencyRecord.operation == operation,
+                IdempotencyRecord.key == request_id,
+            )
+        )
+        if record is None:
+            return request_id, fingerprint, None
+        if record.request_hash != fingerprint:
+            _reject(
+                409,
+                "idempotency_conflict",
+                "The request ID was already used with a different payload",
+                details={"operation": activity_name},
+            )
+        return request_id, fingerprint, copy.deepcopy(record.response_body)
+
+    @staticmethod
+    def _store_activity_result(
+        session: Session,
+        run: Run,
+        activity_name: str,
+        request_id: str,
+        fingerprint: str,
+        result: dict[str, Any],
+    ) -> None:
+        session.add(
+            IdempotencyRecord(
+                tenant_id=run.tenant_id,
+                operation=f"temporal.activity:{activity_name}",
+                key=request_id,
+                request_hash=fingerprint,
+                response_status=200,
+                response_body=copy.deepcopy(result),
+            )
+        )
+
+    def _replay_after_conflict(
+        self, payload: dict[str, Any], activity_name: str
+    ) -> dict[str, Any] | None:
+        with self.session_factory() as session:
+            _, _, result = self._activity_replay(session, payload, activity_name)
+            return result
 
     @staticmethod
     def _latest_attempt(session: Session, run: Run, node_id: str) -> NodeAttempt | None:
@@ -491,6 +560,8 @@ class TemporalActivities:
                         artifact_store=self.artifacts,
                         declared_tools=node.get("tools") or [],
                         cancel_event=cancel_event,
+                        input_schema=node.get("input_schema"),
+                        output_schema=node.get("output_schema"),
                     )
             else:
                 result = self.adk.execute(
@@ -503,6 +574,8 @@ class TemporalActivities:
                     artifact_store=self.artifacts,
                     declared_tools=node.get("tools") or [],
                     cancel_event=cancel_event,
+                    input_schema=node.get("input_schema"),
+                    output_schema=node.get("output_schema"),
                 )
         except Exception as exc:
             with self.session_factory() as session:
@@ -744,6 +817,78 @@ class TemporalActivities:
                 status = "needs_reconciliation"
             return self._effect_result(agent_result, status, effect, run)
 
+    def _await_duplicate_effect(
+        self,
+        payload: dict[str, Any],
+        *,
+        effect_key: str,
+        ordinal: int,
+        lease_id: str,
+        mode: str,
+        artifact_revision: str,
+        destination: str,
+    ) -> dict[str, Any]:
+        """Wait for the owning delivery, then recover its committed outcome."""
+
+        tenant_id = str(payload["tenant_id"])
+        run_id = str(payload["run_id"])
+        deadline = time.monotonic() + DUPLICATE_CLAIM_TIMEOUT_SECONDS
+        while True:
+            with self.session_factory() as session:
+                self._run(session, payload)
+                effect = session.scalar(
+                    select(Effect).where(
+                        Effect.tenant_id == tenant_id,
+                        Effect.run_id == run_id,
+                        Effect.effect_key == effect_key,
+                    )
+                )
+                if effect is None:
+                    _reject(404, "effect_not_found", "Effect not found for this run")
+                status = effect.status
+                receipt_ref = effect.receipt_ref
+                claimed_destination = effect.destination
+            if status in {"confirmed", "reconciled"}:
+                return self._confirm_receipt(
+                    payload,
+                    {
+                        "effect_key": effect_key,
+                        "receipt_ref": receipt_ref,
+                        "artifact_revision": artifact_revision,
+                        "destination": claimed_destination or destination,
+                        "deduplicated": True,
+                    },
+                )
+            if status in {"uncertain", "abandoned"}:
+                return self.mark_effect_uncertain(payload)
+            if status != "started" or time.monotonic() >= deadline:
+                # Recover only the matching still-started claim. If the owner
+                # confirmed while we waited, its result wins instead of being
+                # overwritten by a synthetic uncertainty transition.
+                with self.session_factory() as session:
+                    recovered = recover_effect_claim(
+                        session,
+                        tenant_id=tenant_id,
+                        effect_key=effect_key,
+                        ordinal=ordinal,
+                        lease_id=lease_id,
+                        mode=mode,
+                    )
+                    session.commit()
+                if recovered.status in {"confirmed", "reconciled"}:
+                    return self._confirm_receipt(
+                        payload,
+                        {
+                            "effect_key": effect_key,
+                            "receipt_ref": recovered.receipt_ref,
+                            "artifact_revision": artifact_revision,
+                            "destination": recovered.destination or destination,
+                            "deduplicated": True,
+                        },
+                    )
+                return self.mark_effect_uncertain(payload)
+            time.sleep(DUPLICATE_CLAIM_POLL_SECONDS)
+
     @activity.defn(name=EFFECT_ACTIVITY)
     def execute_effect(self, payload: dict[str, Any]) -> dict[str, Any]:
         agent_result = payload["agent_result"]
@@ -834,7 +979,15 @@ class TemporalActivities:
                 recovered = self.outbox.lookup(tenant_id, key, mode=mode)
                 if recovered is not None:
                     return self._confirm_receipt(payload, recovered)
-            return self.mark_effect_uncertain(payload)
+            return self._await_duplicate_effect(
+                payload,
+                effect_key=key,
+                ordinal=ordinal,
+                lease_id=lease_id,
+                mode=mode,
+                artifact_revision=str(artifact_revision),
+                destination=destination,
+            )
         if claim.status in {"uncertain", "abandoned", "stale", "pending"}:
             return self.mark_effect_uncertain(payload)
         if claim.status == "missing":
@@ -959,7 +1112,14 @@ class TemporalActivities:
             limits = resolved.get("resource_limits") or {}
             estimate = float(limits.get("estimated_cost_usd", 0.01) or 0)
             latest = self._latest_attempt(session, run, node_id)
-            error_class = str(payload.get("error_class") or "activity_failed")[:128]
+            details = payload.get("details")
+            stable = details if isinstance(details, dict) else {}
+            error_class = str(
+                stable.get("error_class")
+                or stable.get("code")
+                or payload.get("error_class")
+                or "activity_failed"
+            )[:128]
             if (
                 latest is not None
                 and latest.status == "failed"
@@ -1091,109 +1251,137 @@ class TemporalActivities:
 
     @activity.defn(name=DECIDE_ACTIVITY)
     def record_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
-        with self.session_factory() as session:
-            run = self._run(session, payload)
-            decision = payload.get("decision")
-            if decision not in {"approve", "reject"}:
-                _reject(422, "invalid_decision", "Decision must be approve or reject")
-            if run.status != "waiting_for_approval":
-                _reject(409, "approval_not_waiting", "The run is not waiting for approval")
-            expires_at = run.approval_expires_at
-            if expires_at is not None and expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-            if expires_at is None or _now() >= expires_at:
-                _reject(409, "approval_expired", "The approval wait has expired")
-            if payload.get("artifact_revision") != run.artifact_revision:
-                _reject(
-                    409,
-                    "stale_artifact_revision",
-                    "The decision names a different artifact revision",
-                    details={
-                        "artifact_revision": payload.get("artifact_revision"),
-                        "expected_revision": run.artifact_revision,
+        try:
+            with self.session_factory() as session:
+                run = self._run(session, payload)
+                request_id, fingerprint, replay = self._activity_replay(
+                    session, payload, DECIDE_ACTIVITY
+                )
+                if replay is not None:
+                    return replay
+                decision = payload.get("decision")
+                if decision not in {"approve", "reject"}:
+                    _reject(422, "invalid_decision", "Decision must be approve or reject")
+                if run.status != "waiting_for_approval":
+                    _reject(409, "approval_not_waiting", "The run is not waiting for approval")
+                expires_at = run.approval_expires_at
+                if expires_at is not None and expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+                if expires_at is None or _now() >= expires_at:
+                    _reject(409, "approval_expired", "The approval wait has expired")
+                if payload.get("artifact_revision") != run.artifact_revision:
+                    _reject(
+                        409,
+                        "stale_artifact_revision",
+                        "The decision names a different artifact revision",
+                        details={
+                            "artifact_revision": payload.get("artifact_revision"),
+                            "expected_revision": run.artifact_revision,
+                        },
+                    )
+                attempt = self._current_attempt(
+                    session,
+                    run,
+                    str(payload["node_id"]),
+                    int(payload["ordinal"]),
+                    str(payload["lease_id"]),
+                )
+                if attempt.status != "waiting":
+                    _reject(409, "approval_not_waiting", "No approval attempt is waiting")
+                now = _now()
+                actor = str(payload.get("actor") or "")
+                session.add(
+                    Approval(
+                        run_id=run.run_id,
+                        tenant_id=run.tenant_id,
+                        artifact_revision=str(run.artifact_revision),
+                        actor=actor,
+                        role="reviewer",
+                        decision=decision,
+                        accepted=True,
+                        decided_at=now,
+                        expires_at=expires_at,
+                    )
+                )
+                output = {
+                    "decision": decision,
+                    "actor": actor,
+                    "artifact_revision": run.artifact_revision,
+                }
+                artifact = self.artifacts.write(
+                    output,
+                    tenant_id=run.tenant_id,
+                    run_id=run.run_id,
+                    node_id=attempt.node_id,
+                    ordinal=attempt.ordinal,
+                    kind="approval",
+                )
+                attempt.output = None
+                attempt.output_ref = artifact.ref
+                attempt.output_hash = artifact.hash
+                attempt.finished_at = now
+                attempt.status = "succeeded" if decision == "approve" else "rejected"
+                run.status = "running" if decision == "approve" else "rejected"
+                run.approval_expires_at = None
+                run.finished_at = None if decision == "approve" else now
+                self._append_event(
+                    session,
+                    run,
+                    "approval.decided",
+                    {
+                        "node_id": attempt.node_id,
+                        "ordinal": attempt.ordinal,
+                        "lease_id": attempt.lease_id,
+                        "artifact_revision": run.artifact_revision,
+                        "actor": actor,
+                        "decision": decision,
+                        "accepted": True,
+                        "output_ref": artifact.ref,
+                        "output_hash": artifact.hash,
+                        "request_id": request_id,
+                        "request_hash": fingerprint,
                     },
                 )
-            attempt = self._current_attempt(
-                session,
-                run,
-                str(payload["node_id"]),
-                int(payload["ordinal"]),
-                str(payload["lease_id"]),
-            )
-            if attempt.status != "waiting":
-                _reject(409, "approval_not_waiting", "No approval attempt is waiting")
-            now = _now()
-            actor = str(payload.get("actor") or "")
-            session.add(
-                Approval(
-                    run_id=run.run_id,
-                    tenant_id=run.tenant_id,
-                    artifact_revision=str(run.artifact_revision),
-                    actor=actor,
-                    role="reviewer",
-                    decision=decision,
-                    accepted=True,
-                    decided_at=now,
-                    expires_at=expires_at,
-                )
-            )
-            output = {
-                "decision": decision,
-                "actor": actor,
-                "artifact_revision": run.artifact_revision,
-            }
-            artifact = self.artifacts.write(
-                output,
-                tenant_id=run.tenant_id,
-                run_id=run.run_id,
-                node_id=attempt.node_id,
-                ordinal=attempt.ordinal,
-                kind="approval",
-            )
-            attempt.output = output
-            attempt.output_ref = artifact.ref
-            attempt.output_hash = artifact.hash
-            attempt.finished_at = now
-            attempt.status = "succeeded" if decision == "approve" else "rejected"
-            run.status = "running" if decision == "approve" else "rejected"
-            run.approval_expires_at = None
-            run.finished_at = None if decision == "approve" else now
-            self._append_event(
-                session,
-                run,
-                "approval.decided",
-                {
-                    "node_id": attempt.node_id,
-                    "ordinal": attempt.ordinal,
-                    "lease_id": attempt.lease_id,
-                    "artifact_revision": run.artifact_revision,
-                    "actor": actor,
-                    "decision": decision,
-                    "accepted": True,
+                result = {
+                    "run_status": run.status,
                     "output_ref": artifact.ref,
                     "output_hash": artifact.hash,
-                },
-            )
-            session.commit()
-            return {
-                "run_status": run.status,
-                "output_ref": artifact.ref,
-                "output_hash": artifact.hash,
-            }
+                }
+                self._store_activity_result(
+                    session, run, DECIDE_ACTIVITY, request_id, fingerprint, result
+                )
+                session.commit()
+                return result
+        except IntegrityError:
+            replay = self._replay_after_conflict(payload, DECIDE_ACTIVITY)
+            if replay is None:
+                raise
+            return replay
 
     @activity.defn(name=EXPIRE_APPROVAL_ACTIVITY)
     def expire_approval(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self.session_factory() as session:
             run = self._run(session, payload)
-            if run.status == "expired":
+            if run.status != "waiting_for_approval":
                 return {"status": run.status}
-            attempt = self._current_attempt(
-                session,
-                run,
-                str(payload["node_id"]),
-                int(payload["ordinal"]),
-                str(payload["lease_id"]),
+            lease_id = str(payload["lease_id"])
+            attempt = session.scalar(
+                select(NodeAttempt).where(
+                    NodeAttempt.run_id == run.run_id,
+                    NodeAttempt.tenant_id == run.tenant_id,
+                    NodeAttempt.node_id == str(payload["node_id"]),
+                    NodeAttempt.ordinal == int(payload["ordinal"]),
+                    NodeAttempt.lease_id == lease_id,
+                )
             )
+            latest = self._latest_attempt(session, run, str(payload["node_id"]))
+            if (
+                attempt is None
+                or attempt.status != "waiting"
+                or latest is None
+                or latest.lease_id != lease_id
+            ):
+                return {"status": run.status}
             now = _now()
             attempt.status = "expired"
             attempt.error_class = "approval_expired"
@@ -1261,86 +1449,108 @@ class TemporalActivities:
 
     @activity.defn(name=RESOLVE_EFFECT_ACTIVITY)
     def resolve_effect(self, payload: dict[str, Any]) -> dict[str, Any]:
-        resolution = payload.get("resolution")
-        evidence = payload.get("evidence")
-        reason = payload.get("reason")
-        if resolution not in {"confirmed", "abandoned"}:
-            _reject(422, "invalid_resolution", "Resolution must be confirmed or abandoned")
-        if resolution == "confirmed" and not evidence:
-            _reject(422, "invalid_reconciliation", "Confirmed effects require evidence")
-        if resolution == "abandoned" and not reason:
-            _reject(422, "invalid_reconciliation", "Abandoned effects require a reason")
-        agent_result = payload["agent_result"]
-        with self.session_factory() as session:
-            run = self._run(session, payload)
-            effect = session.scalar(
-                select(Effect).where(
-                    Effect.tenant_id == run.tenant_id,
-                    Effect.run_id == run.run_id,
-                    Effect.effect_key == payload["effect_key"],
+        try:
+            with self.session_factory() as session:
+                run = self._run(session, payload)
+                request_id, fingerprint, replay = self._activity_replay(
+                    session, payload, RESOLVE_EFFECT_ACTIVITY
                 )
-            )
-            if effect is None:
-                _reject(404, "effect_not_found", "Effect not found for this run")
-            if effect.status != "uncertain":
-                _reject(409, "effect_not_uncertain", "Only an uncertain effect can be reconciled")
-            attempt = self._current_attempt(
-                session,
-                run,
-                effect.node_id,
-                int(agent_result["ordinal"]),
-                str(agent_result["lease_id"]),
-            )
-            now = _now()
-            if resolution == "confirmed":
-                effect.status = "reconciled"
-                effect.receipt_ref = str(evidence)
-                effect.evidence = str(evidence)
-                attempt.status = "succeeded"
-                attempt.error_class = None
-                if attempt.output_ref is None:
-                    attempt.output_ref = agent_result.get("output_ref")
-                    attempt.output_hash = agent_result.get("output_hash")
-            else:
-                effect.status = "abandoned"
-                effect.evidence = str(reason)
-                attempt.status = "abandoned"
-                attempt.error_class = "effect_abandoned"
-            attempt.finished_at = now
-            terminal_status = payload.get("terminal_status")
-            if terminal_status in TERMINAL_STATES:
-                run.status = terminal_status
-            elif run.cancel_requested:
-                run.status = "cancelled"
-            elif resolution == "abandoned":
-                run.status = "abandoned"
-            else:
-                run.status = "running"
-            run.finished_at = now if run.status in TERMINAL_STATES else None
-            self._append_event(
-                session,
-                run,
-                "effect.reconciled",
-                {
-                    "node_id": effect.node_id,
-                    "effect_key": effect.effect_key,
-                    "resolution": resolution,
-                    "receipt_ref": effect.receipt_ref,
-                    "evidence_hash": hash_value(evidence or reason),
-                    "output_ref": attempt.output_ref,
-                    "output_hash": attempt.output_hash,
-                },
-            )
-            session.commit()
-            result = self._effect_result(
-                agent_result,
-                "succeeded" if resolution == "confirmed" else "abandoned",
-                effect,
-                run,
-            )
-            result["output_ref"] = attempt.output_ref
-            result["output_hash"] = attempt.output_hash
-            return result
+                if replay is not None:
+                    return replay
+                resolution = payload.get("resolution")
+                evidence = payload.get("evidence")
+                reason = payload.get("reason")
+                if resolution not in {"confirmed", "abandoned"}:
+                    _reject(422, "invalid_resolution", "Resolution must be confirmed or abandoned")
+                if resolution == "confirmed" and not evidence:
+                    _reject(422, "invalid_reconciliation", "Confirmed effects require evidence")
+                if resolution == "abandoned" and not reason:
+                    _reject(422, "invalid_reconciliation", "Abandoned effects require a reason")
+                agent_result = payload["agent_result"]
+                effect = session.scalar(
+                    select(Effect).where(
+                        Effect.tenant_id == run.tenant_id,
+                        Effect.run_id == run.run_id,
+                        Effect.effect_key == payload["effect_key"],
+                    )
+                )
+                if effect is None:
+                    _reject(404, "effect_not_found", "Effect not found for this run")
+                if effect.status != "uncertain":
+                    _reject(409, "effect_not_uncertain", "Only an uncertain effect can be reconciled")
+                attempt = self._current_attempt(
+                    session,
+                    run,
+                    effect.node_id,
+                    int(agent_result["ordinal"]),
+                    str(agent_result["lease_id"]),
+                )
+                now = _now()
+                if resolution == "confirmed":
+                    effect.status = "reconciled"
+                    effect.receipt_ref = str(evidence)
+                    effect.evidence = str(evidence)
+                    attempt.status = "succeeded"
+                    attempt.error_class = None
+                    if attempt.output_ref is None:
+                        attempt.output_ref = agent_result.get("output_ref")
+                        attempt.output_hash = agent_result.get("output_hash")
+                else:
+                    effect.status = "abandoned"
+                    effect.evidence = str(reason)
+                    attempt.status = "abandoned"
+                    attempt.error_class = "effect_abandoned"
+                attempt.finished_at = now
+                terminal_status = payload.get("terminal_status")
+                if terminal_status in TERMINAL_STATES:
+                    run.status = terminal_status
+                elif run.cancel_requested:
+                    run.status = "cancelled"
+                elif resolution == "abandoned":
+                    run.status = "abandoned"
+                else:
+                    run.status = "running"
+                run.finished_at = now if run.status in TERMINAL_STATES else None
+                self._append_event(
+                    session,
+                    run,
+                    "effect.reconciled",
+                    {
+                        "node_id": effect.node_id,
+                        "effect_key": effect.effect_key,
+                        "resolution": resolution,
+                        "actor": str(payload.get("actor") or ""),
+                        "receipt_ref": effect.receipt_ref,
+                        "evidence_hash": hash_value(evidence or reason),
+                        "output_ref": attempt.output_ref,
+                        "output_hash": attempt.output_hash,
+                        "request_id": request_id,
+                        "request_hash": fingerprint,
+                    },
+                )
+                result = self._effect_result(
+                    agent_result,
+                    "succeeded" if resolution == "confirmed" else "abandoned",
+                    effect,
+                    run,
+                )
+                result["output_ref"] = attempt.output_ref
+                result["output_hash"] = attempt.output_hash
+                self._store_activity_result(
+                    session,
+                    run,
+                    RESOLVE_EFFECT_ACTIVITY,
+                    request_id,
+                    fingerprint,
+                    result,
+                )
+                session.commit()
+                return result
+        except IntegrityError:
+            replay = self._replay_after_conflict(payload, RESOLVE_EFFECT_ACTIVITY)
+            if replay is None:
+                raise
+            return replay
 
     @activity.defn(name=FINISH_ACTIVITY)
     def finish_execution(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1425,6 +1635,8 @@ async def _run_worker() -> None:
         )
         for name, count in concurrency.items()
     }
+    workers: list[Worker] = []
+    tasks: list[asyncio.Task[None]] = []
     try:
         workers = [
             Worker(
@@ -1461,8 +1673,14 @@ async def _run_worker() -> None:
         # are deliberately separate pollers so publish/tool backlog cannot block
         # model work. Only the model cap has a per-tenant limiter, and it is local
         # to this process rather than a cluster-wide guarantee.
-        await asyncio.gather(*(worker.run() for worker in workers))
+        tasks = [asyncio.create_task(worker.run()) for worker in workers]
+        await asyncio.gather(*tasks)
     finally:
+        await asyncio.gather(
+            *(worker.shutdown() for worker in workers), return_exceptions=True
+        )
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         for executor in executors.values():
             executor.shutdown(wait=True, cancel_futures=True)
 

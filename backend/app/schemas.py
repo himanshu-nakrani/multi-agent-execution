@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 
 class APIModel(BaseModel):
@@ -95,6 +95,11 @@ class ReconciliationCreation(APIModel):
     reason: str | None = None
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
+    @field_validator("evidence", "reason", mode="before")
+    @classmethod
+    def trim_optional_text(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
 
 class RerunCreation(APIModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
@@ -152,6 +157,7 @@ class ProjectionView(APIModel):
 class RunView(APIModel):
     run_id: str
     status: str
+    cancel_requested: bool = False
     workflow_id: str
     workflow_revision: int
     artifact_revision: str | None = None

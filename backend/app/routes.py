@@ -145,8 +145,9 @@ def list_runs(
     control: ControlDependency,
     status: str | None = None,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[dict[str, Any]]:
-    return control.list_runs(identity, status, limit)
+    return control.list_runs(identity, status, limit, offset)
 
 
 @router.get("/v1/runs/{run_id}")

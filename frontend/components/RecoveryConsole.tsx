@@ -14,9 +14,55 @@ function needsRecovery(run: RunView): boolean {
 }
 
 function RecoveryCard({ run, onResolved }: { run: RunView; onResolved: () => Promise<void> }) {
-  const { token } = useToken();
-  const candidates = run.effects.filter((effect) => effect.status === "uncertain" || effect.status === "intended");
+  const candidates = run.effects.filter((effect) => effect.status === "uncertain");
   const [effectKey, setEffectKey] = useState(candidates[0]?.effect_key ?? "");
+  const activeEffectKey = candidates.some((effect) => effect.effect_key === effectKey)
+    ? effectKey
+    : candidates[0]?.effect_key ?? "";
+
+  useEffect(() => {
+    if (effectKey !== activeEffectKey) setEffectKey(activeEffectKey);
+  }, [activeEffectKey, effectKey]);
+
+  return (
+    <article className="panel recovery-card">
+      <div className="section-heading">
+        <div><h2><Link href={`/runs/${encodeURIComponent(run.run_id)}`}>{run.run_id}</Link></h2><p className="muted">{run.workflow_id} @ {run.workflow_revision}</p></div>
+        <span className={`status status-${run.status.replace(/[^a-z0-9_-]/gi, "-")}`}>{run.status}</span>
+      </div>
+      {run.compensation_required.length > 0 && (
+        <div className="warning-message"><strong>Compensation may be required.</strong><pre>{JSON.stringify(run.compensation_required, null, 2)}</pre></div>
+      )}
+      {candidates.length === 0 ? (
+        <p className="empty">No uncertain effect was returned. Inspect the run for expired-approval or compensation details; no reconciliation action is available here.</p>
+      ) : (
+        <RecoveryForm
+          key={`${run.run_id}:${activeEffectKey}`}
+          run={run}
+          candidates={candidates}
+          effectKey={activeEffectKey}
+          onEffectKeyChange={setEffectKey}
+          onResolved={onResolved}
+        />
+      )}
+    </article>
+  );
+}
+
+function RecoveryForm({
+  run,
+  candidates,
+  effectKey,
+  onEffectKeyChange,
+  onResolved,
+}: {
+  run: RunView;
+  candidates: RunView["effects"];
+  effectKey: string;
+  onEffectKeyChange: (effectKey: string) => void;
+  onResolved: () => Promise<void>;
+}) {
+  const { token } = useToken();
   const [resolution, setResolution] = useState<"confirmed" | "abandoned">("confirmed");
   const [evidence, setEvidence] = useState("");
   const [reason, setReason] = useState("");
@@ -26,15 +72,9 @@ function RecoveryCard({ run, onResolved }: { run: RunView; onResolved: () => Pro
   const [notice, setNotice] = useState("");
   const keyRef = useRef<{ fingerprint: string; value: string } | null>(null);
 
-  useEffect(() => {
-    if (!candidates.some((effect) => effect.effect_key === effectKey)) {
-      setEffectKey(candidates[0]?.effect_key ?? "");
-    }
-  }, [run.effects, effectKey]); // eslint-disable-line react-hooks/exhaustive-deps
-
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!effectKey || !acknowledged) return;
+    if (!token || !effectKey || !acknowledged) return;
     if (resolution === "confirmed" && !evidence.trim()) {
       setError(new Error("Evidence is required to confirm the original external effect"));
       return;
@@ -71,53 +111,42 @@ function RecoveryCard({ run, onResolved }: { run: RunView; onResolved: () => Pro
   }
 
   return (
-    <article className="panel recovery-card">
-      <div className="section-heading">
-        <div><h2><Link href={`/runs/${encodeURIComponent(run.run_id)}`}>{run.run_id}</Link></h2><p className="muted">{run.workflow_id} @ {run.workflow_revision}</p></div>
-        <span className={`status status-${run.status.replace(/[^a-z0-9_-]/gi, "-")}`}>{run.status}</span>
-      </div>
-      {run.compensation_required.length > 0 && (
-        <div className="warning-message"><strong>Compensation may be required.</strong><pre>{JSON.stringify(run.compensation_required, null, 2)}</pre></div>
-      )}
-      {candidates.length === 0 ? (
-        <p className="empty">No uncertain effect was returned. Inspect the run for expired-approval or compensation details; no reconciliation action is available here.</p>
-      ) : (
-        <form onSubmit={submit} className="stack">
-          <div className="field">
-            <label htmlFor={`effect-${run.run_id}`}>Effect to reconcile</label>
-            <select id={`effect-${run.run_id}`} value={effectKey} onChange={(event) => { setEffectKey(event.target.value); setAcknowledged(false); }}>
-              {candidates.map((effect) => <option key={effect.effect_key} value={effect.effect_key}>{effect.node_id ?? "node"} · {effect.status} · {effect.effect_key}</option>)}
-            </select>
-          </div>
-          <fieldset className="resolution-picker">
-            <legend>Operator resolution</legend>
-            <label><input type="radio" name={`resolution-${run.run_id}`} value="confirmed" checked={resolution === "confirmed"} onChange={() => { setResolution("confirmed"); setAcknowledged(false); }} /> Confirm original receipt</label>
-            <label><input type="radio" name={`resolution-${run.run_id}`} value="abandoned" checked={resolution === "abandoned"} onChange={() => { setResolution("abandoned"); setAcknowledged(false); }} /> Abandon effect</label>
-          </fieldset>
+    <>
+      <form onSubmit={submit} className="stack">
+        <div className="field">
+          <label htmlFor={`effect-${run.run_id}`}>Effect to reconcile</label>
+          <select id={`effect-${run.run_id}`} value={effectKey} onChange={(event) => onEffectKeyChange(event.target.value)}>
+            {candidates.map((effect) => <option key={effect.effect_key} value={effect.effect_key}>{effect.node_id ?? "node"} · {effect.status} · {effect.effect_key}</option>)}
+          </select>
+        </div>
+        <fieldset className="resolution-picker">
+          <legend>Operator resolution</legend>
+          <label><input type="radio" name={`resolution-${run.run_id}`} value="confirmed" checked={resolution === "confirmed"} onChange={() => { setResolution("confirmed"); setAcknowledged(false); setError(null); setNotice(""); }} /> Confirm original receipt</label>
+          <label><input type="radio" name={`resolution-${run.run_id}`} value="abandoned" checked={resolution === "abandoned"} onChange={() => { setResolution("abandoned"); setAcknowledged(false); setError(null); setNotice(""); }} /> Abandon effect</label>
+        </fieldset>
+        {resolution === "confirmed" ? (
+          <div className="field"><label htmlFor={`evidence-${run.run_id}`}>Destination evidence</label><textarea id={`evidence-${run.run_id}`} value={evidence} onChange={(event) => { setEvidence(event.target.value); setAcknowledged(false); setError(null); setNotice(""); }} rows={3} required placeholder="Receipt reference, query result, or other proof" /></div>
+        ) : (
+          <div className="field"><label htmlFor={`reason-${run.run_id}`}>Abandonment reason</label><textarea id={`reason-${run.run_id}`} value={reason} onChange={(event) => { setReason(event.target.value); setAcknowledged(false); setError(null); setNotice(""); }} rows={3} required placeholder="Why the effect must not be resumed" /></div>
+        )}
+        <div className={`consequence ${resolution === "abandoned" ? "warning" : ""}`}>
+          <h3>Before you confirm: consequences</h3>
           {resolution === "confirmed" ? (
-            <div className="field"><label htmlFor={`evidence-${run.run_id}`}>Destination evidence</label><textarea id={`evidence-${run.run_id}`} value={evidence} onChange={(event) => setEvidence(event.target.value)} rows={3} required placeholder="Receipt reference, query result, or other proof" /></div>
+            <p>This records that the <strong>original</strong> external effect completed and resumes the run when allowed. It does not prove the destination by itself and must not be used to justify a second write. Your evidence and actor identity are recorded.</p>
           ) : (
-            <div className="field"><label htmlFor={`reason-${run.run_id}`}>Abandonment reason</label><textarea id={`reason-${run.run_id}`} value={reason} onChange={(event) => setReason(event.target.value)} rows={3} required placeholder="Why the effect must not be resumed" /></div>
+            <p>This marks the effect abandoned and prevents dependent execution from treating it as confirmed. It does <strong>not</strong> delete or roll back a remote side effect; any completed effect may still require explicit manual compensation.</p>
           )}
-          <div className={`consequence ${resolution === "abandoned" ? "warning" : ""}`}>
-            <h3>Before you confirm: consequences</h3>
-            {resolution === "confirmed" ? (
-              <p>This records that the <strong>original</strong> external effect completed and resumes the run when allowed. It does not prove the destination by itself and must not be used to justify a second write. Your evidence and actor identity are recorded.</p>
-            ) : (
-              <p>This marks the effect abandoned and prevents dependent execution from treating it as confirmed. It does <strong>not</strong> delete or roll back a remote side effect; any completed effect may still require explicit manual compensation.</p>
-            )}
-            <p>Local effect-key uniqueness cannot guarantee exactly one remote write. Only destination deduplication or a queryable receipt can prove that.</p>
-          </div>
-          <label className="acknowledgement"><input type="checkbox" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} required /> I reviewed the consequence and evidence for this exact effect.</label>
-          <button className={`button ${resolution === "abandoned" ? "danger" : ""}`} type="submit" disabled={!token || pending || !acknowledged || !effectKey}>
-            {pending ? "Recording…" : resolution === "confirmed" ? "Confirm receipt and resume" : "Confirm abandonment"}
-          </button>
-          <p className="muted small">Unchanged retries reuse the same Idempotency-Key.</p>
-        </form>
-      )}
+          <p>Local effect-key uniqueness cannot guarantee exactly one remote write. Only destination deduplication or a queryable receipt can prove that.</p>
+        </div>
+        <label className="acknowledgement"><input type="checkbox" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} required /> I reviewed the consequence and evidence for this exact effect.</label>
+        <button className={`button ${resolution === "abandoned" ? "danger" : ""}`} type="submit" disabled={!token || pending || !acknowledged || !effectKey}>
+          {pending ? "Recording…" : resolution === "confirmed" ? "Confirm receipt and resume" : "Confirm abandonment"}
+        </button>
+        <p className="muted small">Unchanged retries reuse the same Idempotency-Key.</p>
+      </form>
       <ErrorMessage error={error} title="Reconciliation" />
       {notice && <p className="success" role="status">{notice}</p>}
-    </article>
+    </>
   );
 }
 
@@ -126,30 +155,86 @@ export function RecoveryConsole() {
   const [runs, setRuns] = useState<RunView[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  const generationRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
 
   const load = useCallback(async () => {
+    const generation = ++generationRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const isCurrent = () => generationRef.current === generation && !controller.signal.aborted;
+
     if (!token) {
-      setRuns([]);
+      if (isCurrent()) {
+        inFlightRef.current = false;
+        setRuns([]);
+        setError(null);
+        setLoading(false);
+      }
       return;
     }
-    setLoading(true);
+
+    if (isCurrent()) {
+      inFlightRef.current = true;
+      setLoading(true);
+      setError(null);
+    }
     try {
-      const summaries = await listRuns();
-      const details = await Promise.all(summaries.map((summary) => getRun(summary.run_id)));
-      setRuns(details.filter(needsRecovery));
+      const pageSize = 100;
+      const recovered: RunView[] = [];
+      const seen = new Set<string>();
+      let offset = 0;
+
+      while (isCurrent()) {
+        const summaries = await listRuns({ offset, limit: pageSize, signal: controller.signal });
+        if (!isCurrent()) return;
+        const details = await Promise.all(
+          summaries.map((summary) => getRun(summary.run_id, controller.signal)),
+        );
+        if (!isCurrent()) return;
+
+        for (const run of details) {
+          if (seen.has(run.run_id)) continue;
+          seen.add(run.run_id);
+          if (needsRecovery(run)) recovered.push(run);
+        }
+        if (summaries.length < pageSize) break;
+        offset += summaries.length;
+      }
+
+      if (!isCurrent()) return;
+      setRuns(recovered);
       setError(null);
     } catch (loadError) {
-      setError(loadError);
+      if (isCurrent()) setError(loadError);
     } finally {
-      setLoading(false);
+      if (isCurrent()) {
+        inFlightRef.current = false;
+        setLoading(false);
+      }
     }
   }, [token]);
 
   useEffect(() => {
+    inFlightRef.current = false;
+    setRuns([]);
+    setError(null);
+    setLoading(false);
     void load();
     if (!token) return;
-    const interval = window.setInterval(() => void load(), 5000);
-    return () => window.clearInterval(interval);
+    const interval = window.setInterval(() => {
+      if (inFlightRef.current) return;
+      void load();
+    }, 5000);
+    return () => {
+      generationRef.current += 1;
+      inFlightRef.current = false;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      window.clearInterval(interval);
+    };
   }, [load, token]);
 
   return (

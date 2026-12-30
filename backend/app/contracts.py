@@ -45,9 +45,11 @@ class ExecutionGateway(Protocol):
         artifact_revision: str,
         decision: str,
         actor: str,
+        *,
+        request_id: str | None = None,
     ) -> None: ...
 
-    def cancel(self, run_id: str) -> None: ...
+    def cancel(self, run_id: str, *, request_id: str | None = None) -> None: ...
 
     def reconcile(
         self,
@@ -56,6 +58,9 @@ class ExecutionGateway(Protocol):
         resolution: str,
         evidence: str | None = None,
         reason: str | None = None,
+        *,
+        actor: str | None = None,
+        request_id: str | None = None,
     ) -> None: ...
 
     def recover(self) -> None: ...

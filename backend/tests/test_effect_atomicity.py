@@ -200,6 +200,11 @@ def test_local_same_lease_non_confirmable_has_one_publish_and_confirmation(
     factory, local_engine, monkeypatch
 ):
     run_id, key = _seed_run(factory, reservation=True)
+    # Match the public attempt path: output and its only actual-cost
+    # settlement are durable before effect publication starts.
+    assert local_engine._save_activity_output(
+        run_id, "publish", 1, "lease-1", _result(), restored=False
+    )
     claims = Barrier(2)
     real_claim = execution_module.claim_effect
 

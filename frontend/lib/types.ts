@@ -95,10 +95,12 @@ export interface EffectView {
   destination?: string;
   operation?: string;
   receipt_ref?: string | null;
+  evidence?: string | null;
 }
 
 export interface ApprovalView {
   artifact_revision: string;
+  accepted?: boolean | null;
   actor?: string;
   role?: string;
   decision?: string;
@@ -109,6 +111,7 @@ export interface ApprovalView {
 }
 
 export interface RunView extends RunSummary {
+  cancel_requested: boolean;
   workflow_id: string;
   workflow_revision: number;
   artifact_revision: string | null;

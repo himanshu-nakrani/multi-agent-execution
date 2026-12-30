@@ -31,6 +31,29 @@ def get_db() -> Generator[Session, None, None]:
         yield session
 
 
+def _upgrade_effect_columns(connection) -> None:
+    # Postgres advisory transaction locks serialize concurrent application
+    # processes. Inspect only after acquiring the lock so the loser sees the
+    # winner's committed columns. SQLite retains its original lightweight path.
+    if connection.dialect.name == "postgresql":
+        connection.exec_driver_sql(
+            "SELECT pg_advisory_xact_lock("
+            "hashtext('multi-agent-execution'), hashtext('effect-column-upgrade'))"
+        )
+    columns = {
+        column["name"] for column in inspect(connection).get_columns("effect")
+    }
+    additions = {
+        "claim_lease_id": "VARCHAR(64)",
+        "claim_ordinal": "INTEGER",
+    }
+    for name, column_type in additions.items():
+        if name not in columns:
+            connection.exec_driver_sql(
+                f"ALTER TABLE effect ADD COLUMN {name} {column_type}"
+            )
+
+
 def init_db() -> None:
     # Importing models registers every table before create_all.
     from . import models  # noqa: F401
@@ -40,15 +63,4 @@ def init_db() -> None:
     # create_all does not alter existing tables. Keep this small, idempotent
     # upgrade beside it so both SQLite and Postgres gain nullable claim ownership.
     with engine.begin() as connection:
-        columns = {
-            column["name"] for column in inspect(connection).get_columns("effect")
-        }
-        additions = {
-            "claim_lease_id": "VARCHAR(64)",
-            "claim_ordinal": "INTEGER",
-        }
-        for name, column_type in additions.items():
-            if name not in columns:
-                connection.exec_driver_sql(
-                    f"ALTER TABLE effect ADD COLUMN {name} {column_type}"
-                )
+        _upgrade_effect_columns(connection)

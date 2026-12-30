@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 from temporalio.exceptions import ApplicationError
 
 from app.activities import MockActivityFailure
-from app.contracts import derive_effect_key
+from app.contracts import derive_effect_key, hash_value
 from app.db import Base
 from app.effects import WorkerCrash
 from app.models import Approval, CostLedger, Effect, Event, NodeAttempt, OutboxEntry, Run
@@ -151,7 +151,7 @@ def create_run(factory, nodes: list[dict], *, tenant_id: str = "tenant-a") -> st
                 seq=1,
                 schema_version=1,
                 type="run.created",
-                trace_id=f"trace_{run_id}",
+                trace_id=f"trace_{hash_value([tenant_id, run_id])[:24]}",
                 payload={"run_status": "queued"},
             )
         )
@@ -605,6 +605,9 @@ async def test_worker_constructs_sized_activity_executors_and_shuts_them_down(mo
             created.append(self)
 
         async def run(self):
+            return None
+
+        async def shutdown(self):
             return None
 
     monkeypatch.setattr(worker_module.Client, "connect", fake_connect)

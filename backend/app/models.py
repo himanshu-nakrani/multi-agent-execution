@@ -49,6 +49,16 @@ class WorkflowDefinition(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class TenantBudget(Base):
+    """Tenant launch-budget mutex and last observed active reservation."""
+
+    __tablename__ = "tenant_budget"
+
+    tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    reserved_usd: Mapped[float] = mapped_column(Float, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class Run(Base):
     __tablename__ = "run_view"
     __table_args__ = (

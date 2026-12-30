@@ -8,13 +8,14 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .contracts import ExecutionGateway, derive_effect_key, hash_value
 from .errors import api_error
+from .events import append_event
 from .models import (
     AgentDefinition,
     Approval,
@@ -24,8 +25,10 @@ from .models import (
     IdempotencyRecord,
     NodeAttempt,
     Run,
+    TenantBudget,
     WorkflowDefinition,
 )
+from .projection import TERMINAL_STATES, compensation_required
 from .schemas import (
     AgentRegistration,
     DecisionCreation,
@@ -36,8 +39,6 @@ from .schemas import (
 )
 from .security import Identity, require_role
 from .validation import GraphValidationError, validate_workflow
-
-TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "expired", "rejected", "abandoned"})
 
 
 def _utcnow() -> datetime:
@@ -67,6 +68,12 @@ class ControlPlane:
     def __init__(self, session: Session, gateway: ExecutionGateway | None = None) -> None:
         self.session = session
         self.gateway = gateway
+
+    def _reset_session(self) -> None:
+        """Close the transaction and prevent stale identity-map reads."""
+
+        self.session.rollback()
+        self.session.expire_all()
 
     def _gateway(self) -> ExecutionGateway:
         if self.gateway is None:
@@ -149,9 +156,183 @@ class ControlPlane:
 
     @staticmethod
     def _replay(record: IdempotencyRecord | None) -> tuple[int, dict[str, Any]] | None:
-        if record is None:
+        if record is None or record.response_status == 0:
+            # Zero is a durable in-flight claim, never an HTTP response.
             return None
-        return record.response_status, deepcopy(record.response_body)
+        body = deepcopy(record.response_body)
+        if record.response_status >= 400:
+            detail = body.get("detail", body) if isinstance(body, dict) else body
+            raise HTTPException(status_code=record.response_status, detail=detail)
+        return record.response_status, body
+
+    @staticmethod
+    def _request_id(
+        identity: Identity, operation: str, key: str | None, request_hash: str
+    ) -> str:
+        # A key identifies one logical gateway request even if a conflicting
+        # payload races it. Without a key, the canonical payload is the retry
+        # identity. The operation includes the run ID where appropriate.
+        discriminator = key if key is not None else request_hash
+        digest = hash_value([identity.tenant_id, operation, discriminator])
+        return f"req_{digest[:32]}"
+
+    def _recorded_replay(
+        self, identity: Identity, operation: str, key: str | None, request_hash: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        if key is None:
+            return None
+        return self._replay(
+            self._idempotency_record(identity, operation, key, request_hash)
+        )
+
+    def _replay_and_pending(
+        self, identity: Identity, operation: str, key: str | None, request_hash: str
+    ) -> tuple[tuple[int, dict[str, Any]] | None, bool]:
+        if key is None:
+            return None, False
+        record = self._idempotency_record(identity, operation, key, request_hash)
+        pending = record is not None and record.response_status == 0
+        return self._replay(record), pending
+
+    def _claim_idempotency(
+        self, identity: Identity, operation: str, key: str | None, request_hash: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        """Publish an in-flight claim before calling the execution gateway.
+
+        A pending claim makes late requests retry the same gateway request
+        instead of mistaking the winner's new run state for an early 200/409.
+        If the process dies, the same request ID can finish the operation and
+        complete the claim on retry. No database transaction remains open
+        while the gateway runs.
+        """
+
+        if key is None:
+            return None
+        record = self._idempotency_record(identity, operation, key, request_hash)
+        replay = self._replay(record)
+        if replay is not None or record is not None:
+            return replay
+        self._store_idempotency(identity, operation, key, request_hash, 0, {})
+        try:
+            self.session.commit()
+        except IntegrityError:
+            self._reset_session()
+            record = self._idempotency_record(identity, operation, key, request_hash)
+            replay = self._replay(record)
+            if replay is not None:
+                return replay
+            if record is None:
+                raise
+        return None
+
+    def _complete_idempotency(
+        self,
+        identity: Identity,
+        operation: str,
+        key: str | None,
+        request_hash: str,
+        response: tuple[int, dict[str, Any]],
+    ) -> tuple[tuple[int, dict[str, Any]], bool]:
+        """Atomically complete a claim, or replay its first finished response."""
+
+        if key is None:
+            self.session.commit()
+            return response, False
+        record = self._idempotency_record(identity, operation, key, request_hash)
+        replay = self._replay(record)
+        if replay is not None:
+            self._reset_session()
+            return replay, True
+        if record is None:
+            raise api_error(
+                409,
+                "idempotency_conflict",
+                "The idempotency claim is no longer available",
+                {"operation": operation},
+            )
+        completed = self.session.execute(
+            update(IdempotencyRecord)
+            .where(
+                IdempotencyRecord.id == record.id,
+                IdempotencyRecord.response_status == 0,
+            )
+            .values(response_status=response[0], response_body=deepcopy(response[1]))
+        )
+        if completed.rowcount != 1:
+            self._reset_session()
+            replay = self._recorded_replay(identity, operation, key, request_hash)
+            if replay is not None:
+                return replay, True
+            raise api_error(
+                409,
+                "idempotency_conflict",
+                "The idempotency claim was completed concurrently",
+                {"operation": operation},
+            )
+        self.session.commit()
+        return response, False
+
+    @staticmethod
+    def _error_response(exc: HTTPException) -> tuple[int, dict[str, Any]]:
+        if isinstance(exc.detail, dict) and {"code", "message"}.issubset(exc.detail):
+            detail = deepcopy(exc.detail)
+        else:
+            detail = {
+                "code": "http_error",
+                "message": str(exc.detail),
+                "details": None,
+            }
+        return exc.status_code, {"detail": detail}
+
+    def _record_error(
+        self,
+        identity: Identity,
+        operation: str,
+        key: str | None,
+        request_hash: str,
+        exc: HTTPException,
+    ) -> tuple[int, dict[str, Any]] | None:
+        """Finish a claimed failure, returning a concurrently won success."""
+
+        if key is None:
+            return None
+        response, replayed = self._complete_idempotency(
+            identity, operation, key, request_hash, self._error_response(exc)
+        )
+        return response if replayed else None
+
+    def _commit_early(
+        self,
+        identity: Identity,
+        operation: str,
+        key: str | None,
+        request_hash: str,
+        response: tuple[int, dict[str, Any]],
+    ) -> tuple[int, dict[str, Any]]:
+        """Durably record a successful response produced without a gateway call."""
+
+        if key is None:
+            return response
+        self._store_idempotency(
+            identity, operation, key, request_hash, response[0], response[1]
+        )
+        try:
+            self.session.commit()
+        except IntegrityError:
+            self._reset_session()
+            replay = self._recorded_replay(identity, operation, key, request_hash)
+            if replay is not None:
+                return replay
+            raise
+        return response
+
+    def _gateway_error_replay(
+        self, identity: Identity, operation: str, key: str | None, request_hash: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        # Gateway calls happen after the control transaction has been rolled
+        # back. A winner may have committed while the gateway was running.
+        self._reset_session()
+        return self._recorded_replay(identity, operation, key, request_hash)
 
     def _run(self, identity: Identity, run_id: str) -> Run:
         run = self.session.scalar(
@@ -267,7 +448,9 @@ class ControlPlane:
                     "A registered agent revision cannot be changed",
                     {"id": agent_id, "revision": revision},
                 )
-            return 200, receipt
+            return self._commit_early(
+                identity, operation, key, request_hash, (200, receipt)
+            )
 
         agent = AgentDefinition(
             tenant_id=identity.tenant_id,
@@ -276,9 +459,35 @@ class ControlPlane:
             **desired,
             created_by=identity.actor,
         )
-        self.session.add(agent)
-        self._store_idempotency(identity, operation, key, request_hash, 201, receipt)
-        self.session.commit()
+        try:
+            self.session.add(agent)
+            self._store_idempotency(identity, operation, key, request_hash, 201, receipt)
+            self.session.commit()
+        except IntegrityError:
+            self._reset_session()
+            replay = self._recorded_replay(identity, operation, key, request_hash)
+            if replay is not None:
+                return replay
+            existing = self.session.scalar(
+                select(AgentDefinition).where(
+                    AgentDefinition.tenant_id == identity.tenant_id,
+                    AgentDefinition.id == agent_id,
+                    AgentDefinition.revision == revision,
+                )
+            )
+            if existing is None:
+                raise
+            current = {field: getattr(existing, field) for field in desired}
+            if hash_value(current) != hash_value(desired):
+                raise api_error(
+                    409,
+                    "immutable_agent_revision",
+                    "A registered agent revision cannot be changed",
+                    {"id": agent_id, "revision": revision},
+                ) from None
+            return self._commit_early(
+                identity, operation, key, request_hash, (200, receipt)
+            )
         return 201, receipt
 
     def list_agents(self, identity: Identity) -> list[dict[str, Any]]:
@@ -340,7 +549,11 @@ class ControlPlane:
         requested_id = payload.get("id")
         if requested_id and name_match and name_match.id != requested_id:
             raise api_error(409, "workflow_name_conflict", "Workflow name belongs to another ID")
-        workflow_id = requested_id or (name_match.id if name_match else f"wf_{uuid4().hex[:12]}")
+        workflow_id = requested_id or (
+            name_match.id
+            if name_match
+            else f"wf_{hash_value([identity.tenant_id, payload['name']])[:12]}"
+        )
         latest = self.session.scalar(
             select(WorkflowDefinition)
             .where(
@@ -351,11 +564,20 @@ class ControlPlane:
             .limit(1)
         )
         if latest is not None and latest.graph_hash == graph_hash:
-            return 200, {
-                "id": latest.id,
-                "revision": latest.revision,
-                "graph_hash": latest.graph_hash,
-            }
+            return self._commit_early(
+                identity,
+                operation,
+                key,
+                request_hash,
+                (
+                    200,
+                    {
+                        "id": latest.id,
+                        "revision": latest.revision,
+                        "graph_hash": latest.graph_hash,
+                    },
+                ),
+            )
         revision = (latest.revision + 1) if latest else 1
         workflow = WorkflowDefinition(
             tenant_id=identity.tenant_id,
@@ -367,9 +589,47 @@ class ControlPlane:
             created_by=identity.actor,
         )
         receipt = {"id": workflow_id, "revision": revision, "graph_hash": graph_hash}
-        self.session.add(workflow)
-        self._store_idempotency(identity, operation, key, request_hash, 201, receipt)
-        self.session.commit()
+        try:
+            self.session.add(workflow)
+            self._store_idempotency(identity, operation, key, request_hash, 201, receipt)
+            self.session.commit()
+        except IntegrityError:
+            self._reset_session()
+            replay = self._recorded_replay(identity, operation, key, request_hash)
+            if replay is not None:
+                return replay
+            latest = self.session.scalar(
+                select(WorkflowDefinition)
+                .where(
+                    WorkflowDefinition.tenant_id == identity.tenant_id,
+                    WorkflowDefinition.id == workflow_id,
+                )
+                .order_by(WorkflowDefinition.revision.desc())
+                .limit(1)
+            )
+            if latest is None:
+                raise
+            if latest.graph_hash == graph_hash:
+                return self._commit_early(
+                    identity,
+                    operation,
+                    key,
+                    request_hash,
+                    (
+                        200,
+                        {
+                            "id": latest.id,
+                            "revision": latest.revision,
+                            "graph_hash": latest.graph_hash,
+                        },
+                    ),
+                )
+            if latest.revision >= revision:
+                # Another definition won this revision. Re-read through the
+                # normal path: the same key now conflicts or replays, while a
+                # different key allocates the next revision exactly once.
+                return self.register_workflow(identity, registration, idempotency_key)
+            raise
         return 201, receipt
 
     def list_workflows(self, identity: Identity) -> list[dict[str, Any]]:
@@ -437,6 +697,71 @@ class ControlPlane:
             )
         return 202, self._accepted_run_body(run)
 
+    def _launch_replay(
+        self, identity: Identity, operation: str, key: str | None, request_hash: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        if key is None:
+            return None
+        replay = self._recorded_replay(identity, operation, key, request_hash)
+        if replay is not None:
+            return replay
+        return self._existing_run_replay(identity, operation, key, request_hash)
+
+    def _retry_queued_start(
+        self, identity: Identity, response: tuple[int, dict[str, Any]]
+    ) -> tuple[int, dict[str, Any]]:
+        """Retry dispatch after a crash between run commit and start_run."""
+
+        self._reset_session()
+        run_id = response[1].get("run_id")
+        run = None
+        if run_id:
+            run = self.session.scalar(
+                select(Run).where(
+                    Run.tenant_id == identity.tenant_id, Run.run_id == run_id
+                )
+            )
+        queued = run is not None and run.status == "queued"
+        # Never carry the replay read transaction into the gateway RPC.
+        self._reset_session()
+        if queued:
+            self._invoke(self._gateway().start_run, str(run_id))
+        return response
+
+    def _budget_row(self, tenant_id: str) -> TenantBudget:
+        """Create if needed and lock the tenant's budget row until commit."""
+
+        dialect = self.session.get_bind().dialect.name
+        if dialect in {"sqlite", "postgresql"}:
+            if dialect == "sqlite":
+                from sqlalchemy.dialects.sqlite import insert
+            else:
+                from sqlalchemy.dialects.postgresql import insert
+            statement = (
+                insert(TenantBudget)
+                .values(tenant_id=tenant_id, reserved_usd=0.0)
+                .on_conflict_do_nothing(index_elements=["tenant_id"])
+            )
+            self.session.execute(statement)
+        else:
+            budget = self.session.scalar(
+                select(TenantBudget)
+                .where(TenantBudget.tenant_id == tenant_id)
+                .with_for_update()
+            )
+            if budget is None:
+                try:
+                    with self.session.begin_nested():
+                        self.session.add(TenantBudget(tenant_id=tenant_id, reserved_usd=0.0))
+                        self.session.flush()
+                except IntegrityError:
+                    pass
+        return self.session.scalar(
+            select(TenantBudget)
+            .where(TenantBudget.tenant_id == tenant_id)
+            .with_for_update()
+        )
+
     def _launch(
         self,
         identity: Identity,
@@ -453,14 +778,9 @@ class ControlPlane:
         # Include the operation so equal rerun inputs for different parents can
         # never replay each other's run through the tenant-wide key constraint.
         request_hash = hash_value([operation, payload_hash])
-        replay = self._replay(
-            self._idempotency_record(identity, operation, key, request_hash)
-        )
-        if replay:
-            return replay
-        existing = self._existing_run_replay(identity, operation, key, request_hash)
-        if existing:
-            return existing
+        replay = self._launch_replay(identity, operation, key, request_hash)
+        if replay is not None:
+            return self._retry_queued_start(identity, replay)
         gateway = self._gateway()
         workflow = self._workflow(identity, workflow_id, revision)
         if parent_run_id is not None:
@@ -491,19 +811,41 @@ class ControlPlane:
                 "Estimated node cost exceeds the workflow budget",
                 {"estimated_cost_usd": estimated_cost, "max_cost_usd": max_cost},
             )
-        reserved = self.session.scalar(
-            select(func.coalesce(func.sum(Run.cost_reserved), 0.0)).where(
-                Run.tenant_id == identity.tenant_id,
-                Run.status.not_in(TERMINAL_STATES),
-            )
-        ) or 0.0
-        if float(reserved) + max_cost > settings.tenant_budget_usd:
-            raise api_error(
-                422,
-                "budget_exceeded",
-                "The tenant's remaining run budget is insufficient",
-                {"reserved_usd": float(reserved), "requested_usd": max_cost},
-            )
+        # Validation above only read data. End that transaction before taking
+        # the budget write lock; SQLite cannot safely upgrade a shared read
+        # transaction while another launcher holds the write lock.
+        self._reset_session()
+        budget = self._budget_row(identity.tenant_id)
+        try:
+            # A duplicate may have committed while this request validated its
+            # graph. Re-check after locking so it never consumes budget twice.
+            replay = self._launch_replay(identity, operation, key, request_hash)
+            if replay is not None:
+                self._reset_session()
+                return self._retry_queued_start(identity, replay)
+            reserved = self.session.scalar(
+                select(func.coalesce(func.sum(Run.cost_reserved), 0.0)).where(
+                    Run.tenant_id == identity.tenant_id,
+                    Run.status.not_in(TERMINAL_STATES),
+                )
+            ) or 0.0
+            if float(reserved) + max_cost > settings.tenant_budget_usd:
+                budget.reserved_usd = float(reserved)
+                self.session.commit()
+                raise api_error(
+                    422,
+                    "budget_exceeded",
+                    "The tenant's remaining run budget is insufficient",
+                    {"reserved_usd": float(reserved), "requested_usd": max_cost},
+                )
+            # The row lock serializes launchers on Postgres; the insert/update
+            # write lock provides the same serialization on SQLite. Recompute
+            # from Run states so terminal runs release their reservations even
+            # though execution writers do not know about this cache row.
+            budget.reserved_usd = float(reserved) + max_cost
+        except HTTPException:
+            self._reset_session()
+            raise
 
         now = _utcnow()
         run_id = f"run_{uuid4().hex}"
@@ -555,6 +897,8 @@ class ControlPlane:
                             status="intended",
                         )
                     )
+            # append_event allocates against a persisted Run row.
+            self.session.flush()
             self._record_event(
                 run,
                 "run.created",
@@ -565,57 +909,44 @@ class ControlPlane:
                     "graph_hash": hash_value(graph),
                 },
             )
+            body = self._accepted_run_body(run)
+            # Persist the accepted response with the run. If the process dies
+            # before dispatch, the same key can retry start_run safely.
+            self._store_idempotency(identity, operation, key, request_hash, 202, body)
             self.session.commit()
         except IntegrityError:
-            self.session.rollback()
-            # The unique tenant/key constraint elects one winner. Its run is
-            # visible after the loser's constraint wait; replay that run.
-            existing = self._existing_run_replay(identity, operation, key, request_hash)
-            if existing:
-                return existing
+            self._reset_session()
+            replay = self._launch_replay(identity, operation, key, request_hash)
+            if replay is not None:
+                return self._retry_queued_start(identity, replay)
             raise
+        # The run and idempotency record are committed; no DB transaction or
+        # tenant budget lock is held across this gateway RPC.
         self._invoke(gateway.start_run, run_id)
-        body = self._accepted_run_body(run)
-        self._store_idempotency(identity, operation, key, request_hash, 202, body)
-        self.session.commit()
         return 202, body
 
     def _record_event(self, run: Run, event_type: str, payload: dict[str, Any]) -> Event:
-        largest_seq = self.session.scalar(
-            select(func.max(Event.seq)).where(
-                Event.tenant_id == run.tenant_id, Event.run_id == run.run_id
-            )
-        ) or 0
-        seq = max(int(largest_seq), int(run.last_event_seq or 0)) + 1
-        event = Event(
-            event_id=f"evt_{uuid4().hex}",
-            run_id=run.run_id,
-            tenant_id=run.tenant_id,
-            seq=seq,
-            schema_version=1,
-            type=event_type,
-            trace_id=uuid4().hex,
-            payload=deepcopy(payload),
+        return append_event(
+            self.session, run, event_type, payload, projection="contiguous"
         )
-        self.session.add(event)
-        projected_seq = self.session.scalar(
-            select(Run.projection_seq).where(
-                Run.tenant_id == run.tenant_id, Run.run_id == run.run_id
-            )
-        )
-        if projected_seq is None:
-            projected_seq = int(run.projection_seq or 0)
-        run.last_event_seq = seq
-        # Advancing over a gap would hide engine projection lag. Only advance
-        # when this event is the next contiguous projected sequence.
-        run.projection_seq = seq if int(projected_seq) >= seq - 1 else int(projected_seq)
-        return event
 
-    def list_runs(self, identity: Identity, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    def list_runs(
+        self,
+        identity: Identity,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        if offset < 0:
+            raise api_error(422, "invalid_offset", "Offset must be non-negative")
         statement = select(Run).where(Run.tenant_id == identity.tenant_id)
         if status:
             statement = statement.where(Run.status == status)
-        runs = self.session.scalars(statement.order_by(Run.created_at.desc()).limit(limit))
+        runs = self.session.scalars(
+            statement.order_by(Run.created_at.desc(), Run.run_id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
         return [
             {
                 "run_id": run.run_id,
@@ -667,20 +998,7 @@ class ControlPlane:
         )
 
     def _compensation(self, run: Run, effects: list[Effect]) -> list[dict[str, Any]]:
-        if not run.cancel_requested and run.status != "cancelled":
-            return []
-        return [
-            {
-                "effect_key": effect.effect_key,
-                "node_id": effect.node_id,
-                "destination": effect.destination,
-                "operation": effect.operation,
-                "receipt_ref": effect.receipt_ref,
-                "reason": "explicit_compensation_required",
-            }
-            for effect in effects
-            if effect.status in {"confirmed", "reconciled"}
-        ]
+        return compensation_required(run, effects)
 
     def inspect_run(self, identity: Identity, run_id: str) -> dict[str, Any]:
         run = self._run(identity, run_id)
@@ -778,6 +1096,7 @@ class ControlPlane:
         return {
             "run_id": run.run_id,
             "status": run.status,
+            "cancel_requested": run.cancel_requested,
             "workflow_id": run.workflow_id,
             "workflow_revision": run.workflow_revision,
             "artifact_revision": run.artifact_revision,
@@ -838,13 +1157,18 @@ class ControlPlane:
 
     def _reject_decision(
         self,
-        run: Run,
+        run: Run | str,
         identity: Identity,
         payload: dict[str, Any],
         status_code: int,
         code: str,
         message: str,
     ) -> None:
+        run_id = run if isinstance(run, str) else run.run_id
+        # Gateway errors are handled after their own transaction committed.
+        # Refresh before allocating an event so its run_status cannot be stale.
+        self._reset_session()
+        run = self._run(identity, run_id)
         role = next((role for role in ("reviewer", "operator", "author") if role in identity.roles), "none")
         expires_at = _as_utc(run.approval_expires_at) or _utcnow()
         self.session.add(
@@ -884,27 +1208,35 @@ class ControlPlane:
         payload = _payload(creation)
         key, request_hash = self._key_and_hash(payload, idempotency_key)
         operation = f"run.decision:{run_id}"
-        replay = self._replay(
-            self._idempotency_record(identity, operation, key, request_hash)
-        )
-        if replay:
-            return replay
+        # Authorization is never bypassed by an idempotency replay or a
+        # pending claim owned by another request.
         if "reviewer" not in identity.roles:
-            self._reject_decision(run, identity, payload, 403, "forbidden", "The reviewer role is required")
+            self._reject_decision(run_id, identity, payload, 403, "forbidden", "The reviewer role is required")
         if identity.actor == run.started_by:
-            self._reject_decision(run, identity, payload, 403, "self_approval_denied", "The run starter cannot approve it")
-        if run.status != "waiting_for_approval":
-            self._reject_decision(run, identity, payload, 409, "invalid_run_state", "The run is not waiting for approval")
-        now = _utcnow()
-        expires_at = _as_utc(run.approval_expires_at)
-        if expires_at is None or now >= expires_at:
-            run.status = "expired"
-            run.finished_at = now
-            self._reject_decision(run, identity, payload, 409, "approval_expired", "The approval wait has expired")
-        if payload["artifact_revision"] != run.artifact_revision:
-            self._reject_decision(run, identity, payload, 409, "stale_artifact_revision", "The artifact revision is not current")
+            self._reject_decision(run_id, identity, payload, 403, "self_approval_denied", "The run starter cannot approve it")
+        replay, pending = self._replay_and_pending(identity, operation, key, request_hash)
+        if replay is not None:
+            return replay
+        if not pending:
+            now = _utcnow()
+            expires_at = _as_utc(run.approval_expires_at)
+            expired = run.status == "expired" or (
+                run.status == "waiting_for_approval"
+                and (expires_at is None or now >= expires_at)
+            )
+            if run.status != "waiting_for_approval" and not expired:
+                self._reject_decision(run_id, identity, payload, 409, "invalid_run_state", "The run is not waiting for approval")
+            if not expired and payload["artifact_revision"] != run.artifact_revision:
+                self._reject_decision(run_id, identity, payload, 409, "stale_artifact_revision", "The artifact revision is not current")
 
         gateway = self._gateway()
+        request_id = self._request_id(identity, operation, key, request_hash)
+        claim_replay = self._claim_idempotency(identity, operation, key, request_hash)
+        if claim_replay is not None:
+            return claim_replay
+        # In particular, do not mutate Run.status locally for an expired wait:
+        # the gateway owns the atomic attempt expiry and approval.expired event.
+        self._reset_session()
         try:
             self._invoke(
                 gateway.decide,
@@ -912,21 +1244,33 @@ class ControlPlane:
                 payload["artifact_revision"],
                 payload["decision"],
                 identity.actor,
+                request_id=request_id,
             )
         except HTTPException as exc:
-            if isinstance(exc.detail, dict):
-                self._reject_decision(
-                    run,
-                    identity,
-                    payload,
-                    int(exc.status_code),
-                    str(exc.detail.get("code", "decision_rejected")),
-                    str(exc.detail.get("message", "The execution engine rejected the decision")),
+            replay = self._gateway_error_replay(identity, operation, key, request_hash)
+            if replay is not None:
+                return replay
+            try:
+                if isinstance(exc.detail, dict):
+                    self._reject_decision(
+                        run_id,
+                        identity,
+                        payload,
+                        int(exc.status_code),
+                        str(exc.detail.get("code", "decision_rejected")),
+                        str(exc.detail.get("message", "The execution engine rejected the decision")),
+                    )
+                raise exc
+            except HTTPException as final_exc:
+                replay = self._record_error(
+                    identity, operation, key, request_hash, final_exc
                 )
-            raise
+                if replay is not None:
+                    return replay
+                raise
         # The workflow/engine owns the accepted transition and its audit event.
         # Refresh the projection instead of writing a second transition here.
-        self.session.expire_all()
+        self._reset_session()
         run = self._run(identity, run_id)
         body = {
             "run_id": run_id,
@@ -935,9 +1279,10 @@ class ControlPlane:
             "decision": payload["decision"],
             "accepted": True,
         }
-        self._store_idempotency(identity, operation, key, request_hash, 202, body)
-        self.session.commit()
-        return 202, body
+        response, _ = self._complete_idempotency(
+            identity, operation, key, request_hash, (202, body)
+        )
+        return response
 
     def _cancellation_body(self, identity: Identity, run: Run) -> dict[str, Any]:
         effects = self._effects(identity, run.run_id)
@@ -962,25 +1307,71 @@ class ControlPlane:
         payload: dict[str, Any] = {}
         key, request_hash = self._key_and_hash(payload, idempotency_key)
         operation = f"run.cancel:{run_id}"
-        replay = self._replay(
-            self._idempotency_record(identity, operation, key, request_hash)
-        )
-        if replay:
+        replay, pending = self._replay_and_pending(identity, operation, key, request_hash)
+        if replay is not None:
             if run.cancel_requested or run.status in TERMINAL_STATES:
                 # Cancel has an endpoint-specific contract: repeats return 200
                 # with current terminal state, even when the key is reused.
                 return 200, self._cancellation_body(identity, run)
             return replay
-        if run.cancel_requested or run.status in TERMINAL_STATES:
-            return 200, self._cancellation_body(identity, run)
+        if not pending and (run.cancel_requested or run.status in TERMINAL_STATES):
+            return self._commit_early(
+                identity,
+                operation,
+                key,
+                request_hash,
+                (200, self._cancellation_body(identity, run)),
+            )
         gateway = self._gateway()
-        self._invoke(gateway.cancel, run_id)
-        self.session.expire_all()
+        request_id = self._request_id(identity, operation, key, request_hash)
+        claim_replay = self._claim_idempotency(identity, operation, key, request_hash)
+        if claim_replay is not None:
+            run = self._run(identity, run_id)
+            if run.cancel_requested or run.status in TERMINAL_STATES:
+                return 200, self._cancellation_body(identity, run)
+            return claim_replay
+        self._reset_session()
+        try:
+            self._invoke(gateway.cancel, run_id, request_id=request_id)
+        except HTTPException as exc:
+            replay = self._gateway_error_replay(identity, operation, key, request_hash)
+            if replay is not None:
+                run = self._run(identity, run_id)
+                if run.cancel_requested or run.status in TERMINAL_STATES:
+                    return 200, self._cancellation_body(identity, run)
+                return replay
+            recorded = self._record_error(identity, operation, key, request_hash, exc)
+            if recorded is not None:
+                run = self._run(identity, run_id)
+                if run.cancel_requested or run.status in TERMINAL_STATES:
+                    return 200, self._cancellation_body(identity, run)
+                return recorded
+            raise
+        self._reset_session()
         run = self._run(identity, run_id)
         body = self._cancellation_body(identity, run)
-        self._store_idempotency(identity, operation, key, request_hash, 202, body)
-        self.session.commit()
-        return 202, body
+        response, replayed = self._complete_idempotency(
+            identity, operation, key, request_hash, (202, body)
+        )
+        if replayed:
+            run = self._run(identity, run_id)
+            if run.cancel_requested or run.status in TERMINAL_STATES:
+                return 200, self._cancellation_body(identity, run)
+        return response
+
+    @staticmethod
+    def _reconciliation_payload(
+        creation: ReconciliationCreation | dict[str, Any],
+    ) -> dict[str, Any]:
+        payload = _payload(creation)
+        for field in ("evidence", "reason"):
+            value = payload.get(field)
+            if isinstance(value, str):
+                # Empty optional fields are irrelevant to the other resolution;
+                # required-field validation below rejects whitespace only where
+                # that field is actually used.
+                payload[field] = value.strip() or None
+        return payload
 
     def reconcile(
         self,
@@ -991,60 +1382,85 @@ class ControlPlane:
     ) -> tuple[int, dict[str, Any]]:
         run = self._run(identity, run_id)
         require_role(identity, "operator")
-        payload = _payload(creation)
+        payload = self._reconciliation_payload(creation)
         key, request_hash = self._key_and_hash(payload, idempotency_key)
         operation = f"run.reconcile:{run_id}"
-        replay = self._replay(
-            self._idempotency_record(identity, operation, key, request_hash)
-        )
-        if replay:
+        replay, pending = self._replay_and_pending(identity, operation, key, request_hash)
+        if replay is not None:
             return replay
-        effect = self.session.scalar(
-            select(Effect).where(
-                Effect.tenant_id == identity.tenant_id,
-                Effect.run_id == run_id,
-                Effect.effect_key == payload["effect_key"],
-            )
-        )
-        if effect is None:
-            raise api_error(404, "effect_not_found", "Effect not found for this run")
+        effect_key = payload["effect_key"]
         resolution = payload["resolution"]
-        if resolution == "confirmed" and not payload.get("evidence"):
-            raise api_error(422, "invalid_reconciliation", "Confirmed effects require evidence")
-        if resolution == "abandoned" and not payload.get("reason"):
-            raise api_error(422, "invalid_reconciliation", "Abandoned effects require a reason")
-        current_resolution = (
-            "abandoned" if effect.status == "abandoned"
-            else "confirmed" if effect.status in {"confirmed", "reconciled"}
-            else None
-        )
-        if current_resolution:
-            if current_resolution != resolution:
-                raise api_error(409, "effect_already_resolved", "The effect has a different resolution")
-            return 200, {
-                "run_id": run_id,
-                "status": run.status,
-                "effect": self._effect_body(effect),
-                "resolution": resolution,
-            }
-        if effect.status != "uncertain":
-            raise api_error(409, "invalid_effect_state", "Only uncertain effects require reconciliation")
+        if not pending:
+            effect = self.session.scalar(
+                select(Effect).where(
+                    Effect.tenant_id == identity.tenant_id,
+                    Effect.run_id == run_id,
+                    Effect.effect_key == effect_key,
+                )
+            )
+            if effect is None:
+                raise api_error(404, "effect_not_found", "Effect not found for this run")
+            if resolution == "confirmed" and not payload.get("evidence"):
+                raise api_error(422, "invalid_reconciliation", "Confirmed effects require evidence")
+            if resolution == "abandoned" and not payload.get("reason"):
+                raise api_error(422, "invalid_reconciliation", "Abandoned effects require a reason")
+            current_resolution = (
+                "abandoned" if effect.status == "abandoned"
+                else "confirmed" if effect.status in {"confirmed", "reconciled"}
+                else None
+            )
+            if current_resolution:
+                if current_resolution != resolution:
+                    raise api_error(409, "effect_already_resolved", "The effect has a different resolution")
+                return self._commit_early(
+                    identity,
+                    operation,
+                    key,
+                    request_hash,
+                    (
+                        200,
+                        {
+                            "run_id": run_id,
+                            "status": run.status,
+                            "effect": self._effect_body(effect),
+                            "resolution": resolution,
+                        },
+                    ),
+                )
+            if effect.status != "uncertain":
+                raise api_error(409, "invalid_effect_state", "Only uncertain effects require reconciliation")
         gateway = self._gateway()
-        self._invoke(
-            gateway.reconcile,
-            run_id,
-            effect.effect_key,
-            resolution,
-            payload.get("evidence"),
-            payload.get("reason"),
-        )
-        self.session.expire_all()
+        request_id = self._request_id(identity, operation, key, request_hash)
+        claim_replay = self._claim_idempotency(identity, operation, key, request_hash)
+        if claim_replay is not None:
+            return claim_replay
+        self._reset_session()
+        try:
+            self._invoke(
+                gateway.reconcile,
+                run_id,
+                effect_key,
+                resolution,
+                payload.get("evidence"),
+                payload.get("reason"),
+                actor=identity.actor,
+                request_id=request_id,
+            )
+        except HTTPException as exc:
+            replay = self._gateway_error_replay(identity, operation, key, request_hash)
+            if replay is not None:
+                return replay
+            recorded = self._record_error(identity, operation, key, request_hash, exc)
+            if recorded is not None:
+                return recorded
+            raise
+        self._reset_session()
         run = self._run(identity, run_id)
         effect = self.session.scalar(
             select(Effect).where(
                 Effect.tenant_id == identity.tenant_id,
                 Effect.run_id == run_id,
-                Effect.effect_key == payload["effect_key"],
+                Effect.effect_key == effect_key,
             )
         )
         body = {
@@ -1053,9 +1469,10 @@ class ControlPlane:
             "effect": self._effect_body(effect),
             "resolution": resolution,
         }
-        self._store_idempotency(identity, operation, key, request_hash, 202, body)
-        self.session.commit()
-        return 202, body
+        response, _ = self._complete_idempotency(
+            identity, operation, key, request_hash, (202, body)
+        )
+        return response
 
     def rerun(
         self,

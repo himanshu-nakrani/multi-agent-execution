@@ -16,6 +16,25 @@ TERMINAL_STATES = frozenset(
 )
 
 
+def compensation_required(run: Run, effects: list[Effect]) -> list[dict[str, Any]]:
+    """Return completed effects needing compensation under the projection policy."""
+
+    if not (run.cancel_requested or run.status in TERMINAL_STATES - {"succeeded"}):
+        return []
+    return [
+        {
+            "effect_key": effect.effect_key,
+            "node_id": effect.node_id,
+            "destination": effect.destination,
+            "operation": effect.operation,
+            "receipt_ref": effect.receipt_ref,
+            "reason": "completed_effect_requires_explicit_compensation",
+        }
+        for effect in effects
+        if effect.status in {"confirmed", "reconciled"}
+    ]
+
+
 def _utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
@@ -174,24 +193,12 @@ def build_run_view(
         )
     )
     spent = sum(float(entry.actual_usd or 0) for entry in ledger)
-    compensation_required: list[dict[str, Any]] = []
-    if run.cancel_requested or run.status in TERMINAL_STATES - {"succeeded"}:
-        compensation_required = [
-            {
-                "effect_key": effect.effect_key,
-                "node_id": effect.node_id,
-                "destination": effect.destination,
-                "operation": effect.operation,
-                "receipt_ref": effect.receipt_ref,
-                "reason": "completed_effect_requires_explicit_compensation",
-            }
-            for effect in effect_rows
-            if effect.status in {"confirmed", "reconciled"}
-        ]
+    compensation = compensation_required(run, effect_rows)
 
     return {
         "run_id": run.run_id,
         "status": run.status,
+        "cancel_requested": run.cancel_requested,
         "workflow_id": run.workflow_id,
         "workflow_revision": run.workflow_revision,
         "artifact_revision": run.artifact_revision,
@@ -203,7 +210,7 @@ def build_run_view(
         "projection": projection_lag(session, run),
         "effects": effects,
         "approvals": approvals,
-        "compensation_required": compensation_required,
+        "compensation_required": compensation,
     }
 
 
@@ -244,12 +251,20 @@ def rebuild_projection(session: Session, run_id: str) -> dict[str, Any] | None:
             run.workflow_id = payload.get("workflow_id", run.workflow_id)
             run.workflow_revision = payload.get("workflow_revision", run.workflow_revision)
             run.parent_run_id = payload.get("parent_run_id", run.parent_run_id)
-        if payload.get("run_status"):
+        if event.type in {"approval.expired", "run.expired"}:
+            # Expiry is authoritative and terminal. Later stale control-plane
+            # rejection events must not make a rebuild resurrect the wait.
+            status = "expired"
+        elif status != "expired" and payload.get("run_status"):
             status = payload["run_status"]
         if event.type == "approval.requested":
             run.artifact_revision = payload.get("artifact_revision")
             run.approval_expires_at = _parse_datetime(payload.get("expires_at"))
-        elif event.type == "approval.decided" and payload.get("decision") == "approve":
+        elif (
+            event.type == "approval.decided"
+            and payload.get("decision") == "approve"
+            and status != "expired"
+        ):
             run.approval_expires_at = None
         if status in TERMINAL_STATES:
             if previous_status not in TERMINAL_STATES:

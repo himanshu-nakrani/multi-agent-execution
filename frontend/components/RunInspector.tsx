@@ -3,13 +3,30 @@
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { cancelRun, decide, getRun, listEvents, newIdempotencyKey } from "@/lib/api";
+import { cancelRun, decide, getRun, listAllEvents, newIdempotencyKey } from "@/lib/api";
 import type { EventView, RunView } from "@/lib/types";
 import { useToken } from "./TokenProvider";
 import { ErrorMessage } from "./ErrorMessage";
 
 function text(value: unknown): string {
   return value === undefined || value === null || value === "" ? "—" : String(value);
+}
+
+const TERMINAL_RUN_STATES: Record<string, true> = {
+  succeeded: true,
+  failed: true,
+  cancelled: true,
+  expired: true,
+  rejected: true,
+  abandoned: true,
+};
+
+function mergeEvents(current: EventView[], incoming: EventView[]): EventView[] {
+  if (incoming.length === 0) return current;
+  const merged = new Map<number, EventView>();
+  for (const event of current) merged.set(event.seq, event);
+  for (const event of incoming) merged.set(event.seq, event);
+  return [...merged.values()].sort((a, b) => a.seq - b.seq);
 }
 
 export function RunInspector({ runId }: { runId: string }) {
@@ -27,37 +44,103 @@ export function RunInspector({ runId }: { runId: string }) {
   const [cancelResult, setCancelResult] = useState<unknown>(null);
   const decisionKeyRef = useRef<{ fingerprint: string; value: string } | null>(null);
   const cancelKeyRef = useRef<{ runId: string; value: string } | null>(null);
+  const generationRef = useRef(0);
+  const actionGenerationRef = useRef(0);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+  const eventsRef = useRef<EventView[]>([]);
 
   const load = useCallback(async () => {
+    const generation = ++generationRef.current;
+    pollAbortRef.current?.abort();
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
+    const isCurrent = () => generationRef.current === generation && !controller.signal.aborted;
+
     if (!token) {
-      setRun(null);
-      setEvents([]);
+      eventsRef.current = [];
+      if (isCurrent()) {
+        inFlightRef.current = false;
+        setRun(null);
+        setEvents([]);
+        setError(null);
+        setEventError(null);
+        setLoading(false);
+      }
       return;
     }
-    setLoading(true);
-    const [runResult, eventResult] = await Promise.allSettled([getRun(runId), listEvents(runId)]);
-    if (runResult.status === "fulfilled") {
-      setRun(runResult.value);
-      setError(null);
-    } else {
-      setError(runResult.reason);
+
+    if (isCurrent()) {
+      inFlightRef.current = true;
+      setLoading(true);
     }
-    if (eventResult.status === "fulfilled") {
-      setEvents(eventResult.value);
-      setEventError(null);
-    } else {
-      setEventError(eventResult.reason);
+    try {
+      const cachedEvents = eventsRef.current;
+      const lastSeq = cachedEvents.reduce((latest, event) => Math.max(latest, event.seq), 0);
+      const [runResult, eventResult] = await Promise.allSettled([
+        getRun(runId, controller.signal),
+        listAllEvents(runId, {
+          afterSeq: cachedEvents.length > 0 ? lastSeq : undefined,
+          signal: controller.signal,
+        }),
+      ]);
+      if (!isCurrent()) return;
+
+      if (runResult.status === "fulfilled") {
+        setRun(runResult.value);
+        setError(null);
+      } else {
+        setError(runResult.reason);
+      }
+      if (eventResult.status === "fulfilled") {
+        const mergedEvents = mergeEvents(cachedEvents, eventResult.value);
+        eventsRef.current = mergedEvents;
+        setEvents(mergedEvents);
+        setEventError(null);
+      } else {
+        setEventError(eventResult.reason);
+      }
+    } finally {
+      if (isCurrent()) {
+        inFlightRef.current = false;
+        setLoading(false);
+      }
     }
-    setLoading(false);
   }, [runId, token]);
 
   useEffect(() => {
+    generationRef.current += 1;
+    actionGenerationRef.current += 1;
+    pollAbortRef.current?.abort();
+    inFlightRef.current = false;
+    eventsRef.current = [];
+    decisionKeyRef.current = null;
+    cancelKeyRef.current = null;
     setRun(null);
     setEvents([]);
+    setLoading(false);
+    setError(null);
+    setEventError(null);
+    setActionError(null);
+    setNotice("");
+    setArtifactRevision("");
+    setDecisionPending(false);
+    setCancelPending(false);
+    setCancelResult(null);
     void load();
     if (!token) return;
-    const interval = window.setInterval(() => void load(), 2000);
-    return () => window.clearInterval(interval);
+    const interval = window.setInterval(() => {
+      if (inFlightRef.current) return;
+      void load();
+    }, 2000);
+    return () => {
+      generationRef.current += 1;
+      actionGenerationRef.current += 1;
+      inFlightRef.current = false;
+      pollAbortRef.current?.abort();
+      pollAbortRef.current = null;
+      window.clearInterval(interval);
+    };
   }, [load, token]);
 
   useEffect(() => {
@@ -65,6 +148,8 @@ export function RunInspector({ runId }: { runId: string }) {
   }, [run?.artifact_revision]);
 
   async function submitDecision(decision: "approve" | "reject") {
+    const actionGeneration = actionGenerationRef.current;
+    const isCurrent = () => actionGenerationRef.current === actionGeneration;
     const revision = artifactRevision.trim();
     if (!revision) {
       setActionError(new Error("Enter the exact artifact revision before deciding"));
@@ -81,12 +166,13 @@ export function RunInspector({ runId }: { runId: string }) {
     setNotice("");
     try {
       await decide(runId, { artifact_revision: revision, decision }, key.value);
+      if (!isCurrent()) return;
       setNotice(`${decision === "approve" ? "Approval" : "Rejection"} submitted for artifact ${revision}.`);
       await load();
     } catch (decisionError) {
-      setActionError(decisionError);
+      if (isCurrent()) setActionError(decisionError);
     } finally {
-      setDecisionPending(false);
+      if (isCurrent()) setDecisionPending(false);
     }
   }
 
@@ -96,6 +182,8 @@ export function RunInspector({ runId }: { runId: string }) {
   }
 
   async function submitCancellation() {
+    const actionGeneration = actionGenerationRef.current;
+    const isCurrent = () => actionGenerationRef.current === actionGeneration;
     let key = cancelKeyRef.current;
     if (key?.runId !== runId) {
       key = { runId, value: newIdempotencyKey() };
@@ -106,13 +194,14 @@ export function RunInspector({ runId }: { runId: string }) {
     setNotice("");
     try {
       const result = await cancelRun(runId, key.value);
+      if (!isCurrent()) return;
       setCancelResult(result);
       setNotice("Cancellation submitted. Repeating this action reuses the same Idempotency-Key.");
       await load();
     } catch (cancelError) {
-      setActionError(cancelError);
+      if (isCurrent()) setActionError(cancelError);
     } finally {
-      setCancelPending(false);
+      if (isCurrent()) setCancelPending(false);
     }
   }
 
@@ -142,9 +231,11 @@ export function RunInspector({ runId }: { runId: string }) {
         <div className="header-actions">
           {run && <span className={`status status-${run.status.replace(/[^a-z0-9_-]/gi, "-")}`}>{run.status}</span>}
           <button className="button secondary" type="button" onClick={() => void load()} disabled={loading}>{loading ? "Refreshing…" : "Refresh"}</button>
-          <button className="button danger" type="button" onClick={() => void submitCancellation()} disabled={cancelPending}>
-            {cancelPending ? "Cancelling…" : "Cancel run"}
-          </button>
+          {run && !TERMINAL_RUN_STATES[run.status] && !run.cancel_requested && (
+            <button className="button danger" type="button" onClick={() => void submitCancellation()} disabled={cancelPending}>
+              {cancelPending ? "Cancelling…" : "Cancel run"}
+            </button>
+          )}
         </div>
       </div>
 
@@ -167,19 +258,21 @@ export function RunInspector({ runId }: { runId: string }) {
           </section>
           {projectionLagging && <p className="warning-message" role="status">The projection is behind the authoritative event history. Values below may be stale.</p>}
 
-          <section className="panel" aria-labelledby="approval-title">
-            <h2 id="approval-title">Exact-revision decision</h2>
-            <p className="muted">Current artifact: <code>{text(run.artifact_revision)}</code>. Expiry: <code>{text(run.approval_expires_at)}</code>.</p>
-            <p className="muted">The API enforces reviewer role, self-approval policy, exact content revision, and the 24-hour expiry.</p>
-            <form onSubmit={submitDecisionForm} className="decision-form">
-              <div className="field">
-                <label htmlFor="artifact-revision">Artifact revision</label>
-                <input id="artifact-revision" value={artifactRevision} onChange={(event) => setArtifactRevision(event.target.value)} required spellCheck={false} />
-              </div>
-              <button className="button" type="submit" disabled={decisionPending}>Approve exact revision</button>
-              <button className="button danger" type="button" onClick={() => void submitDecision("reject")} disabled={decisionPending}>Reject exact revision</button>
-            </form>
-          </section>
+          {run.status === "waiting_for_approval" && (
+            <section className="panel" aria-labelledby="approval-title">
+              <h2 id="approval-title">Exact-revision decision</h2>
+              <p className="muted">Current artifact: <code>{text(run.artifact_revision)}</code>. Expiry: <code>{text(run.approval_expires_at)}</code>.</p>
+              <p className="muted">The API enforces reviewer role, self-approval policy, exact content revision, and the 24-hour expiry.</p>
+              <form onSubmit={submitDecisionForm} className="decision-form">
+                <div className="field">
+                  <label htmlFor="artifact-revision">Artifact revision</label>
+                  <input id="artifact-revision" value={artifactRevision} onChange={(event) => setArtifactRevision(event.target.value)} required spellCheck={false} />
+                </div>
+                <button className="button" type="submit" disabled={decisionPending}>Approve exact revision</button>
+                <button className="button danger" type="button" onClick={() => void submitDecision("reject")} disabled={decisionPending}>Reject exact revision</button>
+              </form>
+            </section>
+          )}
 
           <section className="panel" aria-labelledby="nodes-title">
             <h2 id="nodes-title">Nodes</h2>
@@ -236,6 +329,15 @@ export function RunInspector({ runId }: { runId: string }) {
                   <strong>{effect.status}</strong> · {text(effect.node_id)} · {text(effect.destination)}
                   <code className="break-code">{effect.effect_key}</code>
                   <small>Receipt: {text(effect.receipt_ref)}</small>
+                  {effect.evidence !== undefined && effect.evidence !== null && (
+                    <small>
+                      {effect.status === "abandoned"
+                        ? "Abandonment reason"
+                        : effect.status === "confirmed" || effect.status === "reconciled"
+                          ? "Confirmation evidence"
+                          : "Evidence"}: {text(effect.evidence)}
+                    </small>
+                  )}
                 </article>
               ))}
             </section>
@@ -246,6 +348,9 @@ export function RunInspector({ runId }: { runId: string }) {
                   <strong>{text(approval.decision ?? approval.status)}</strong> · <code>{approval.artifact_revision}</code>
                   <small>Actor: {text(approval.actor)} · Role: {text(approval.role)}</small>
                   <small>Decided: {text(approval.decided_at)} · Expires: {text(approval.expires_at)}</small>
+                  {approval.accepted !== undefined && approval.accepted !== null && (
+                    <small>Attempt result: <strong>{approval.accepted ? "Accepted" : "Rejected"}</strong></small>
+                  )}
                   {approval.reason && <small>Reason: {approval.reason}</small>}
                 </article>
               ))}

@@ -213,6 +213,8 @@ See the [operator runbook](docs/RUNBOOK.md) for state transitions, cancellation 
 
 Relative database and artifact paths are resolved from the process working directory. The Make targets run backend commands from `backend/`.
 
+After upgrading an existing deployment, restart the API before launching runs so its idempotent initialization creates new tables such as `tenant_budget` and applies effect-column upgrades. The API and worker must share the same database and artifact storage.
+
 ## HTTP API
 
 Interactive documentation is available at http://localhost:8000/docs when the API is running.
@@ -240,7 +242,9 @@ curl \
   http://localhost:8000/v1/runs
 ```
 
-Use an `Idempotency-Key` header on run creation, rerun, decisions, cancellation, and reconciliation. Reusing a key with a different payload returns a conflict rather than performing a second operation.
+Use an `Idempotency-Key` header on every POST, including definition registration, run creation, rerun, decisions, cancellation, and reconciliation. Reusing a key with a different payload returns a conflict rather than performing a second operation. Concurrent retries share a durable claim and replay the first completed response.
+
+Run listing accepts `offset` and `limit`; event history accepts `after_seq` and `limit`. The console follows these pages, deduplicates events by sequence, and prevents stale overlapping polls from replacing newer state.
 
 [`scripts/demo_reference.py`](scripts/demo_reference.py) is a complete client example for registration, launch, polling, approval, cancellation, and failure injection.
 
@@ -278,7 +282,7 @@ npm --prefix frontend run build
 
 The backend tests use isolated databases and deterministic activities. Coverage includes graph validation, tenant isolation, concurrent launch and rerun idempotency, parallel joins, approval expiry, stale leases, exact budget accounting, worker restart recovery, effect claims, and ambiguous publication.
 
-The real Temporal worker and API have also been exercised with `WorkflowEnvironment.start_local()` and a scratch PostgreSQL database through approval, non-confirmable reconciliation, rejection, and cancellation. Docker Compose has been statically validated but was not launched in the development environment.
+The real Temporal worker and API have also been exercised with `WorkflowEnvironment.start_local()` and a scratch PostgreSQL database through approval, non-confirmable reconciliation, rejection, cancellation, and six-way concurrent approval. Additional loops cover concurrent registration and mutation replay, atomic event allocation, two-process Postgres migration, and browser-driven recovery. Docker Compose has been statically validated but was not launched in the development environment.
 
 ## Current boundaries
 

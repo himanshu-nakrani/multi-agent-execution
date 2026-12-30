@@ -14,6 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.control import ControlPlane
 from app.db import Base, get_db
+from app.execution import ExecutionError
 from app.models import Approval, Effect, Event, NodeAttempt, Run
 from app.routes import router
 from app.schemas import DecisionCreation
@@ -34,9 +35,18 @@ class FakeGateway:
         self.decide_calls: list[tuple[str, str, str, str]] = []
         self.cancel_calls: list[str] = []
         self.reconcile_calls: list[tuple[Any, ...]] = []
+        self.decision_request_ids: list[str | None] = []
+        self.cancel_request_ids: list[str | None] = []
+        self.reconcile_request_ids: list[str | None] = []
+        self.reconcile_actors: list[str | None] = []
 
     def start_run(self, run_id: str) -> None:
         self.start_calls.append(run_id)
+        with self.session_factory() as session:
+            run = session.get(Run, run_id)
+            if run is not None and run.status == "queued":
+                run.status = "running"
+                session.commit()
 
     @staticmethod
     def _record(session: Session, run: Run, event_type: str) -> None:
@@ -54,30 +64,63 @@ class FakeGateway:
             )
         )
 
-    def decide(self, run_id: str, artifact_revision: str, decision: str, actor: str) -> None:
+    def decide(
+        self,
+        run_id: str,
+        artifact_revision: str,
+        decision: str,
+        actor: str,
+        *,
+        request_id: str | None = None,
+    ) -> None:
         self.decide_calls.append((run_id, artifact_revision, decision, actor))
+        self.decision_request_ids.append(request_id)
+        expired = False
         with self.session_factory() as session:
             run = session.get(Run, run_id)
             expires_at = run.approval_expires_at
-            run.status = "running" if decision == "approve" else "rejected"
-            run.approval_expires_at = None
-            session.add(
-                Approval(
-                    run_id=run_id,
-                    tenant_id=run.tenant_id,
-                    artifact_revision=artifact_revision,
-                    actor=actor,
-                    role="reviewer",
-                    decision=decision,
-                    accepted=True,
-                    expires_at=expires_at,
-                )
+            if expires_at is not None and expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            expired = run.status == "expired" or (
+                expires_at is not None and expires_at <= datetime.now(timezone.utc)
             )
-            self._record(session, run, "approval.decided")
-            session.commit()
+            if expired:
+                now = datetime.now(timezone.utc)
+                for attempt in session.scalars(
+                    select(NodeAttempt).where(
+                        NodeAttempt.run_id == run_id, NodeAttempt.status == "waiting"
+                    )
+                ):
+                    attempt.status = "expired"
+                    attempt.error_class = "approval_expired"
+                    attempt.finished_at = now
+                run.status = "expired"
+                run.finished_at = now
+                self._record(session, run, "approval.expired")
+                session.commit()
+            else:
+                run.status = "running" if decision == "approve" else "rejected"
+                run.approval_expires_at = None
+                session.add(
+                    Approval(
+                        run_id=run_id,
+                        tenant_id=run.tenant_id,
+                        artifact_revision=artifact_revision,
+                        actor=actor,
+                        role="reviewer",
+                        decision=decision,
+                        accepted=True,
+                        expires_at=expires_at,
+                    )
+                )
+                self._record(session, run, "approval.decided")
+                session.commit()
+        if expired:
+            raise ExecutionError(409, "approval_expired", "The approval wait has expired")
 
-    def cancel(self, run_id: str) -> None:
+    def cancel(self, run_id: str, *, request_id: str | None = None) -> None:
         self.cancel_calls.append(run_id)
+        self.cancel_request_ids.append(request_id)
         with self.session_factory() as session:
             run = session.get(Run, run_id)
             run.cancel_requested = True
@@ -93,8 +136,13 @@ class FakeGateway:
         resolution: str,
         evidence: str | None = None,
         reason: str | None = None,
+        *,
+        actor: str | None = None,
+        request_id: str | None = None,
     ) -> None:
         self.reconcile_calls.append((run_id, effect_key, resolution, evidence, reason))
+        self.reconcile_actors.append(actor)
+        self.reconcile_request_ids.append(request_id)
         with self.session_factory() as session:
             run = session.get(Run, run_id)
             effect = session.scalar(select(Effect).where(Effect.effect_key == effect_key))
@@ -451,7 +499,11 @@ def test_expired_decision_is_rejected_and_run_expires(env: Any) -> None:
         rejected = session.scalar(select(Approval).where(Approval.run_id == run_id))
         assert rejected.accepted is False
         assert rejected.reason == "approval_expired"
-    assert env.gateway.decide_calls == []
+    assert env.gateway.decide_calls == [
+        (run_id, "art-current", "approve", "reviewer-a")
+    ]
+    assert len(env.gateway.decision_request_ids) == 1
+    assert env.gateway.decision_request_ids[0]
 
 
 def test_exact_decision_is_accepted_and_idempotent(env: Any) -> None:
