@@ -496,21 +496,8 @@ class ControlPlane:
         )
         self.session.add(run)
         for node in graph["nodes"]:
-            resolved = node.get("resolved_agent")
-            if resolved:
-                resource_limits = resolved.get("resource_limits") or {}
-                self.session.add(
-                    CostLedger(
-                        run_id=run_id,
-                        tenant_id=identity.tenant_id,
-                        node_id=node["id"],
-                        attempt_ordinal=0,
-                        reserved_usd=float(resource_limits.get("estimated_cost_usd", 0.01)),
-                        model=str(resource_limits.get("model", "mock")),
-                        tokens_in=int(resource_limits.get("tokens_in", 0)),
-                        tokens_out=int(resource_limits.get("tokens_out", 0)),
-                    )
-                )
+            # Reservations are appended by the execution adapter at dispatch.
+            # Ordinal zero is not an attempt and must not be counted twice.
             effect = node.get("effect")
             if effect:
                 effect_key = derive_effect_key(

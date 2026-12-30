@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.db import Base, get_db
 from app.execution import LocalEngine
-from app.models import Approval, Effect, Event, OutboxEntry, Run
+from app.models import Approval, CostLedger, Effect, Event, OutboxEntry, Run
 from app.routes import router
 
 AUTHOR = {"Authorization": "Bearer demo-author-a"}
@@ -71,14 +71,19 @@ def register_agent(harness: Any, agent_id: str, value: str) -> None:
     assert response.status_code == 201, response.text
 
 
-def register_workflow(harness: Any, nodes: list[dict[str, Any]], name: str) -> dict[str, Any]:
+def register_workflow(
+    harness: Any,
+    nodes: list[dict[str, Any]],
+    name: str,
+    limits: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     response = harness.client.post(
         "/v1/workflows",
         headers=AUTHOR,
         json={
             "name": name,
             "nodes": nodes,
-            "limits": {"max_cost_usd": 2.5, "max_wall_clock_s": 90000},
+            "limits": limits or {"max_cost_usd": 2.5, "max_wall_clock_s": 90000},
         },
     )
     assert response.status_code == 201, response.text
@@ -212,3 +217,22 @@ def test_cancel_replay_with_same_key_returns_current_terminal_state(harness: Any
     assert first.status_code == 202, first.text
     assert second.status_code == 200, second.text
     assert first.json()["status"] == second.json()["status"] == "cancelled"
+
+
+def test_exact_launch_budget_dispatches_and_settles_once(harness: Any) -> None:
+    register_agent(harness, "worker", "done")
+    workflow = register_workflow(
+        harness,
+        [{"id": "work", "agent": "worker@1"}],
+        "exact-budget",
+        {"max_cost_usd": 0.01, "max_wall_clock_s": 90000},
+    )
+    run_id = launch(harness, workflow, "exact-budget-run")["run_id"]
+    succeeded = wait_for(harness, run_id, "succeeded")
+    assert succeeded["cost"]["spent_usd"] == pytest.approx(0.01)
+    with harness.sessions() as session:
+        ledger = list(session.scalars(select(CostLedger).where(CostLedger.run_id == run_id)))
+        assert len(ledger) == 2
+        assert sum(float(entry.reserved_usd or 0) for entry in ledger) == pytest.approx(0.01)
+        assert sum(float(entry.actual_usd or 0) for entry in ledger) == pytest.approx(0.01)
+        assert {entry.attempt_ordinal for entry in ledger} == {1}

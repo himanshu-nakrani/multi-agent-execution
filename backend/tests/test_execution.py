@@ -208,7 +208,10 @@ def test_parallel_dag_join_events_cost_and_projection(harness):
             by_node["research"].finished_at, by_node["metrics"].finished_at
         )
         assert by_node["draft"].input_manifest["research"]["output_hash"]
-        assert session.scalar(select(func.count(CostLedger.id)).where(CostLedger.run_id == run_id)) == 3
+        ledger = list(session.scalars(select(CostLedger).where(CostLedger.run_id == run_id)))
+        assert len(ledger) == 6  # one append-only reservation and settlement per node
+        assert sum(float(entry.reserved_usd or 0) for entry in ledger) == pytest.approx(0.03)
+        assert sum(float(entry.actual_usd or 0) for entry in ledger) == pytest.approx(0.03)
         events = list(
             session.scalars(select(Event).where(Event.run_id == run_id).order_by(Event.seq))
         )

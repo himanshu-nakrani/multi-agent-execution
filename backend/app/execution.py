@@ -628,20 +628,21 @@ class LocalEngine:
             output=copy.deepcopy(previous.output) if restored_output else None,
         )
         session.add(attempt)
-        if restored_output:
-            session.add(
-                CostLedger(
-                    run_id=run.run_id,
-                    tenant_id=run.tenant_id,
-                    node_id=node_id,
-                    attempt_ordinal=ordinal,
-                    reserved_usd=0,
-                    actual_usd=0,
-                    model="mock",
-                    tokens_in=0,
-                    tokens_out=0,
-                )
+        limits = self._resolved_agent(run, node).get("resource_limits") or {}
+        estimate = float(limits.get("estimated_cost_usd", 0) or 0)
+        session.add(
+            CostLedger(
+                run_id=run.run_id,
+                tenant_id=run.tenant_id,
+                node_id=node_id,
+                attempt_ordinal=ordinal,
+                reserved_usd=0 if restored_output else estimate,
+                actual_usd=0,
+                model=str(limits.get("model") or "mock"),
+                tokens_in=int(limits.get("tokens_in", 0) or 0),
+                tokens_out=int(limits.get("tokens_out", 0) or 0),
             )
+        )
         self._append_event(
             session,
             run,
@@ -797,15 +798,19 @@ class LocalEngine:
     ) -> None:
         if result is None:
             return
-        existing = session.scalar(
-            select(CostLedger).where(
+        reservation = session.scalar(
+            select(CostLedger)
+            .where(
                 CostLedger.run_id == run.run_id,
                 CostLedger.tenant_id == run.tenant_id,
                 CostLedger.node_id == attempt.node_id,
                 CostLedger.attempt_ordinal == attempt.ordinal,
             )
+            .order_by(CostLedger.id)
+            .limit(1)
         )
-        if existing is None:
+        if reservation is None:
+            # Direct activity callers still get a reservation before settlement.
             session.add(
                 CostLedger(
                     run_id=run.run_id,
@@ -813,13 +818,28 @@ class LocalEngine:
                     node_id=attempt.node_id,
                     attempt_ordinal=attempt.ordinal,
                     reserved_usd=result.reserved_usd,
-                    actual_usd=result.actual_usd,
+                    actual_usd=0,
                     model=result.model,
                     tokens_in=result.tokens_in,
                     tokens_out=result.tokens_out,
                 )
             )
             session.flush()
+        # The ledger is append-only: settlement never mutates the reservation.
+        session.add(
+            CostLedger(
+                run_id=run.run_id,
+                tenant_id=run.tenant_id,
+                node_id=attempt.node_id,
+                attempt_ordinal=attempt.ordinal,
+                reserved_usd=0,
+                actual_usd=result.actual_usd,
+                model=result.model,
+                tokens_in=result.tokens_in,
+                tokens_out=result.tokens_out,
+            )
+        )
+        session.flush()
         run.cost_spent = sum(
             float(value or 0)
             for value in session.scalars(
