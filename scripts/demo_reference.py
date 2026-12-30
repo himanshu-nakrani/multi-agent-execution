@@ -17,6 +17,11 @@ from urllib.request import Request, urlopen
 
 
 OBJECT_SCHEMA = {"type": "object", "properties": {}}
+VALUE_SCHEMA = {
+    "type": "object",
+    "properties": {"value": {"type": "string"}},
+    "required": ["value"],
+}
 
 
 def call(base: str, method: str, path: str, token: str, body: Any = None, key: str | None = None) -> tuple[int, Any]:
@@ -55,20 +60,20 @@ def main() -> None:
     reviewer = "demo-reviewer-a"
     suffix = uuid.uuid4().hex[:8]
     agents = [
-        ("researcher", ["mcp:search"]),
-        ("metrics", ["mcp:sql.readonly"]),
-        ("writer", []),
-        ("publisher", []),
+        ("researcher", ["mcp:search"], f"research:{suffix}"),
+        ("metrics", ["mcp:sql.readonly"], f"metrics:{suffix}"),
+        ("writer", [], f"draft:{suffix}"),
+        ("publisher", [], f"published:{suffix}"),
     ]
-    for agent_id, tools in agents:
+    for agent_id, tools, output in agents:
         expect(args.base, "POST", "/v1/agents", author, {
             "id": f"{agent_id}-{suffix}",
             "revision": 1,
             "input_schema": OBJECT_SCHEMA,
-            "output_schema": OBJECT_SCHEMA,
+            "output_schema": VALUE_SCHEMA,
             "tool_allowlist": tools,
             "resource_limits": {"estimated_cost_usd": 0.01, "model": "mock"},
-            "model_policy": {"latency_s": 0.05},
+            "model_policy": {"latency_s": 0.05, "output": {"value": output}},
         }, key=f"agent-{agent_id}-{suffix}", statuses={201, 200})
     prefix = suffix
     workflow = expect(args.base, "POST", "/v1/workflows", author, {
