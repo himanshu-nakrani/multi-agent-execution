@@ -53,7 +53,7 @@ export interface RunSummary {
 }
 
 export interface AttemptView {
-  node_id: string;
+  node_id?: string;
   ordinal: number;
   lease_id?: string | null;
   status: string;
@@ -70,6 +70,7 @@ export interface NodeView {
   state: string;
   attempts: number;
   attempt_details?: AttemptView[];
+  attempt_history?: AttemptView[];
   output_ref?: string | null;
   output_hash?: string | null;
   error_class?: string | null;

@@ -122,7 +122,12 @@ export function RunInspector({ runId }: { runId: string }) {
 
   const attempts = run?.attempts?.length
     ? run.attempts
-    : run?.nodes.flatMap((node) => node.attempt_details ?? []) ?? [];
+    : run?.nodes.flatMap((node) =>
+        (node.attempt_history ?? node.attempt_details ?? []).map((attempt) => ({
+          ...attempt,
+          node_id: attempt.node_id ?? node.id,
+        })),
+      ) ?? [];
   const projectionLagging = run ? run.projection.lag_ms > 0 || run.projection.last_event_seq !== run.projection.projected_event_seq : false;
 
   return (
@@ -214,7 +219,7 @@ export function RunInspector({ runId }: { runId: string }) {
                 <thead><tr><th scope="col">Node</th><th scope="col">Ordinal</th><th scope="col">Status</th><th scope="col">Lease</th><th scope="col">Input ref</th><th scope="col">Output ref</th><th scope="col">Started</th><th scope="col">Finished</th><th scope="col">Error</th></tr></thead>
                 <tbody>{attempts.map((attempt) => (
                   <tr key={`${attempt.node_id}-${attempt.ordinal}`}>
-                    <th scope="row">{attempt.node_id}</th><td>{attempt.ordinal}</td><td>{attempt.status}</td>
+                    <th scope="row">{text(attempt.node_id)}</th><td>{attempt.ordinal}</td><td>{attempt.status}</td>
                     <td><code>{text(attempt.lease_id)}</code></td><td><code>{text(attempt.input_ref)}</code></td>
                     <td><code>{text(attempt.output_ref)}</code></td><td>{text(attempt.started_at)}</td><td>{text(attempt.finished_at)}</td><td>{text(attempt.error_class)}</td>
                   </tr>

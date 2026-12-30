@@ -209,6 +209,10 @@ class LocalEngine:
         )
         session.add(event)
         run.last_event_seq = seq
+        # This adapter updates the Run projection and its durable child rows in
+        # the same transaction. Mark the contiguous event folded; a separately
+        # inserted, unprojected event still produces truthful nonzero lag.
+        run.projection_seq = seq
         return event
 
     @staticmethod

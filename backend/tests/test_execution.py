@@ -220,7 +220,8 @@ def test_parallel_dag_join_events_cost_and_projection(harness):
         assert view["completed_nodes"] == ["research", "metrics", "draft"]
         assert view["cost"]["spent_usd"] == pytest.approx(0.03)
         assert view["projection"]["last_event_seq"] == len(events)
-        assert view["projection"]["lag_ms"] >= 0
+        assert view["projection"]["projected_event_seq"] == len(events)
+        assert view["projection"]["lag_ms"] == 0
         assert build_run_view(session, run_id, "tenant-b") is None
 
         run = session.scalar(select(Run).where(Run.run_id == run_id))

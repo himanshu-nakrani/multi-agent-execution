@@ -162,6 +162,8 @@ def test_reference_workflow_approval_and_publication(harness: Any) -> None:
     assert approved.status_code == 202, approved.text
     succeeded = wait_for(harness, run_id, "succeeded")
     assert set(succeeded["completed_nodes"]) == {"research", "metrics", "draft", "review", "publish"}
+    assert succeeded["projection"]["projected_event_seq"] == succeeded["projection"]["last_event_seq"]
+    assert succeeded["projection"]["lag_ms"] == 0
 
     with harness.sessions() as session:
         assert outbox_count(session, run_id) == 1
