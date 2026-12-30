@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterator
 
 import pytest
@@ -236,3 +237,24 @@ def test_exact_launch_budget_dispatches_and_settles_once(harness: Any) -> None:
         assert sum(float(entry.reserved_usd or 0) for entry in ledger) == pytest.approx(0.01)
         assert sum(float(entry.actual_usd or 0) for entry in ledger) == pytest.approx(0.01)
         assert {entry.attempt_ordinal for entry in ledger} == {1}
+
+
+def test_concurrent_duplicate_launch_replays_one_run(harness: Any) -> None:
+    register_agent(harness, "worker", "done")
+    workflow = register_workflow(harness, [{"id": "work", "agent": "worker@1"}], "concurrent-launch")
+    payload = {"workflow_id": workflow["id"], "revision": workflow["revision"], "inputs": {"topic": "same"}}
+    headers = {**AUTHOR, "Idempotency-Key": "concurrent-launch-key"}
+
+    def submit(_: int) -> Any:
+        return harness.client.post("/v1/runs", headers=headers, json=payload)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        responses = list(pool.map(submit, range(6)))
+    assert [response.status_code for response in responses] == [202] * 6
+    run_ids = {response.json()["run_id"] for response in responses}
+    assert len(run_ids) == 1
+    run_id = run_ids.pop()
+    assert wait_for(harness, run_id, "succeeded")["status"] == "succeeded"
+    with harness.sessions() as session:
+        assert session.scalar(select(func.count(Run.run_id)).where(Run.idempotency_key == "concurrent-launch-key")) == 1
+        assert session.scalar(select(func.count(Event.event_id)).where(Event.run_id == run_id, Event.type == "run.created")) == 1

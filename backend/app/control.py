@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .config import settings
@@ -403,6 +404,39 @@ class ControlPlane:
             operation="run.create",
         )
 
+    @staticmethod
+    def _accepted_run_body(run: Run) -> dict[str, Any]:
+        body = {
+            "run_id": run.run_id,
+            "status": "queued",
+            "pinned": deepcopy(run.pinned),
+        }
+        if run.parent_run_id:
+            body["parent_run_id"] = run.parent_run_id
+        return body
+
+    def _existing_run_replay(
+        self, identity: Identity, key: str | None, request_hash: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        if key is None:
+            return None
+        run = self.session.scalar(
+            select(Run).where(
+                Run.tenant_id == identity.tenant_id,
+                Run.idempotency_key == key,
+            )
+        )
+        if run is None:
+            return None
+        if run.request_hash != request_hash:
+            raise api_error(
+                409,
+                "idempotency_conflict",
+                "The idempotency key was already used with a different payload",
+                {"operation": "run.create"},
+            )
+        return 202, self._accepted_run_body(run)
+
     def _launch(
         self,
         identity: Identity,
@@ -421,6 +455,10 @@ class ControlPlane:
         )
         if replay:
             return replay
+        if operation == "run.create":
+            existing = self._existing_run_replay(identity, key, request_hash)
+            if existing:
+                return existing
         gateway = self._gateway()
         workflow = self._workflow(identity, workflow_id, revision)
         if parent_run_id is not None:
@@ -494,41 +532,49 @@ class ControlPlane:
             cost_spent=0.0,
             started_at=now,
         )
-        self.session.add(run)
-        for node in graph["nodes"]:
-            # Reservations are appended by the execution adapter at dispatch.
-            # Ordinal zero is not an attempt and must not be counted twice.
-            effect = node.get("effect")
-            if effect:
-                effect_key = derive_effect_key(
-                    identity.tenant_id, run_id, node["id"], effect["operation"]
-                )
-                self.session.add(
-                    Effect(
-                        tenant_id=identity.tenant_id,
-                        effect_key=effect_key,
-                        run_id=run_id,
-                        node_id=node["id"],
-                        destination=effect["destination"],
-                        operation=effect["operation"],
-                        status="intended",
+        try:
+            self.session.add(run)
+            for node in graph["nodes"]:
+                # Reservations are appended by the execution adapter at dispatch.
+                # Ordinal zero is not an attempt and must not be counted twice.
+                effect = node.get("effect")
+                if effect:
+                    effect_key = derive_effect_key(
+                        identity.tenant_id, run_id, node["id"], effect["operation"]
                     )
-                )
-        self._record_event(
-            run,
-            "run.created",
-            {
-                "workflow_id": workflow_id,
-                "workflow_revision": revision,
-                "parent_run_id": parent_run_id,
-                "graph_hash": hash_value(graph),
-            },
-        )
-        self.session.commit()
+                    self.session.add(
+                        Effect(
+                            tenant_id=identity.tenant_id,
+                            effect_key=effect_key,
+                            run_id=run_id,
+                            node_id=node["id"],
+                            destination=effect["destination"],
+                            operation=effect["operation"],
+                            status="intended",
+                        )
+                    )
+            self._record_event(
+                run,
+                "run.created",
+                {
+                    "workflow_id": workflow_id,
+                    "workflow_revision": revision,
+                    "parent_run_id": parent_run_id,
+                    "graph_hash": hash_value(graph),
+                },
+            )
+            self.session.commit()
+        except IntegrityError:
+            self.session.rollback()
+            if operation == "run.create":
+                # The unique tenant/key constraint elects one winner. Its run is
+                # visible after the loser's constraint wait; replay that run.
+                existing = self._existing_run_replay(identity, key, request_hash)
+                if existing:
+                    return existing
+            raise
         self._invoke(gateway.start_run, run_id)
-        body = {"run_id": run_id, "status": "queued", "pinned": deepcopy(pinned)}
-        if parent_run_id:
-            body["parent_run_id"] = parent_run_id
+        body = self._accepted_run_body(run)
         self._store_idempotency(identity, operation, key, request_hash, 202, body)
         self.session.commit()
         return 202, body
