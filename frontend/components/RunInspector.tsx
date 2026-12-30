@@ -1,0 +1,277 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import { cancelRun, decide, getRun, listEvents, newIdempotencyKey } from "@/lib/api";
+import type { EventView, RunView } from "@/lib/types";
+import { useToken } from "./TokenProvider";
+import { ErrorMessage } from "./ErrorMessage";
+
+function text(value: unknown): string {
+  return value === undefined || value === null || value === "" ? "—" : String(value);
+}
+
+export function RunInspector({ runId }: { runId: string }) {
+  const { token } = useToken();
+  const [run, setRun] = useState<RunView | null>(null);
+  const [events, setEvents] = useState<EventView[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [eventError, setEventError] = useState<unknown>(null);
+  const [actionError, setActionError] = useState<unknown>(null);
+  const [notice, setNotice] = useState("");
+  const [artifactRevision, setArtifactRevision] = useState("");
+  const [decisionPending, setDecisionPending] = useState(false);
+  const [cancelPending, setCancelPending] = useState(false);
+  const [cancelResult, setCancelResult] = useState<unknown>(null);
+  const decisionKeyRef = useRef<{ fingerprint: string; value: string } | null>(null);
+  const cancelKeyRef = useRef<{ runId: string; value: string } | null>(null);
+
+  const load = useCallback(async () => {
+    if (!token) {
+      setRun(null);
+      setEvents([]);
+      return;
+    }
+    setLoading(true);
+    const [runResult, eventResult] = await Promise.allSettled([getRun(runId), listEvents(runId)]);
+    if (runResult.status === "fulfilled") {
+      setRun(runResult.value);
+      setError(null);
+    } else {
+      setError(runResult.reason);
+    }
+    if (eventResult.status === "fulfilled") {
+      setEvents(eventResult.value);
+      setEventError(null);
+    } else {
+      setEventError(eventResult.reason);
+    }
+    setLoading(false);
+  }, [runId, token]);
+
+  useEffect(() => {
+    setRun(null);
+    setEvents([]);
+    void load();
+    if (!token) return;
+    const interval = window.setInterval(() => void load(), 2000);
+    return () => window.clearInterval(interval);
+  }, [load, token]);
+
+  useEffect(() => {
+    setArtifactRevision(run?.artifact_revision ?? "");
+  }, [run?.artifact_revision]);
+
+  async function submitDecision(decision: "approve" | "reject") {
+    const revision = artifactRevision.trim();
+    if (!revision) {
+      setActionError(new Error("Enter the exact artifact revision before deciding"));
+      return;
+    }
+    const fingerprint = JSON.stringify({ runId, revision, decision });
+    let key = decisionKeyRef.current;
+    if (key?.fingerprint !== fingerprint) {
+      key = { fingerprint, value: newIdempotencyKey() };
+      decisionKeyRef.current = key;
+    }
+    setDecisionPending(true);
+    setActionError(null);
+    setNotice("");
+    try {
+      await decide(runId, { artifact_revision: revision, decision }, key.value);
+      setNotice(`${decision === "approve" ? "Approval" : "Rejection"} submitted for artifact ${revision}.`);
+      await load();
+    } catch (decisionError) {
+      setActionError(decisionError);
+    } finally {
+      setDecisionPending(false);
+    }
+  }
+
+  function submitDecisionForm(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void submitDecision("approve");
+  }
+
+  async function submitCancellation() {
+    let key = cancelKeyRef.current;
+    if (key?.runId !== runId) {
+      key = { runId, value: newIdempotencyKey() };
+      cancelKeyRef.current = key;
+    }
+    setCancelPending(true);
+    setActionError(null);
+    setNotice("");
+    try {
+      const result = await cancelRun(runId, key.value);
+      setCancelResult(result);
+      setNotice("Cancellation submitted. Repeating this action reuses the same Idempotency-Key.");
+      await load();
+    } catch (cancelError) {
+      setActionError(cancelError);
+    } finally {
+      setCancelPending(false);
+    }
+  }
+
+  if (!token) {
+    return <section className="panel"><h1>Run inspector</h1><p className="empty">Save a bearer token to inspect this run.</p></section>;
+  }
+
+  const attempts = run?.attempts?.length
+    ? run.attempts
+    : run?.nodes.flatMap((node) => node.attempt_details ?? []) ?? [];
+  const projectionLagging = run ? run.projection.lag_ms > 0 || run.projection.last_event_seq !== run.projection.projected_event_seq : false;
+
+  return (
+    <>
+      <div className="page-heading inspector-heading">
+        <div>
+          <Link href="/">← All runs</Link>
+          <p className="eyebrow">Run inspector</p>
+          <h1><code>{runId}</code></h1>
+          <p>Polls the run projection and event timeline every 2 seconds. Output payloads remain references, not inline blobs.</p>
+        </div>
+        <div className="header-actions">
+          {run && <span className={`status status-${run.status.replace(/[^a-z0-9_-]/gi, "-")}`}>{run.status}</span>}
+          <button className="button secondary" type="button" onClick={() => void load()} disabled={loading}>{loading ? "Refreshing…" : "Refresh"}</button>
+          <button className="button danger" type="button" onClick={() => void submitCancellation()} disabled={cancelPending}>
+            {cancelPending ? "Cancelling…" : "Cancel run"}
+          </button>
+        </div>
+      </div>
+
+      <ErrorMessage error={error} title="Run inspection" />
+      <ErrorMessage error={actionError} title="Run action" />
+      {notice && <p className="success" role="status">{notice}</p>}
+      {cancelResult !== null && <details className="panel"><summary>Last cancellation response</summary><pre>{JSON.stringify(cancelResult, null, 2)}</pre></details>}
+      {!run && loading && <p className="empty">Loading run…</p>}
+
+      {run && (
+        <div className="stack">
+          <section className="metric-grid" aria-label="Run summary">
+            <div className="metric"><span>Workflow</span><strong>{run.workflow_id} @ {run.workflow_revision}</strong></div>
+            <div className="metric"><span>Reserved cost</span><strong>${run.cost.reserved_usd.toFixed(2)}</strong></div>
+            <div className="metric"><span>Spent cost</span><strong>${run.cost.spent_usd.toFixed(4)}</strong></div>
+            <div className={`metric ${projectionLagging ? "warning" : ""}`}>
+              <span>Projection lag</span><strong>{run.projection.lag_ms} ms</strong>
+              <small>Events {run.projection.projected_event_seq} / {run.projection.last_event_seq}</small>
+            </div>
+          </section>
+          {projectionLagging && <p className="warning-message" role="status">The projection is behind the authoritative event history. Values below may be stale.</p>}
+
+          <section className="panel" aria-labelledby="approval-title">
+            <h2 id="approval-title">Exact-revision decision</h2>
+            <p className="muted">Current artifact: <code>{text(run.artifact_revision)}</code>. Expiry: <code>{text(run.approval_expires_at)}</code>.</p>
+            <p className="muted">The API enforces reviewer role, self-approval policy, exact content revision, and the 24-hour expiry.</p>
+            <form onSubmit={submitDecisionForm} className="decision-form">
+              <div className="field">
+                <label htmlFor="artifact-revision">Artifact revision</label>
+                <input id="artifact-revision" value={artifactRevision} onChange={(event) => setArtifactRevision(event.target.value)} required spellCheck={false} />
+              </div>
+              <button className="button" type="submit" disabled={decisionPending}>Approve exact revision</button>
+              <button className="button danger" type="button" onClick={() => void submitDecision("reject")} disabled={decisionPending}>Reject exact revision</button>
+            </form>
+          </section>
+
+          <section className="panel" aria-labelledby="nodes-title">
+            <h2 id="nodes-title">Nodes</h2>
+            <p className="muted">Completed: {run.completed_nodes.length ? run.completed_nodes.join(", ") : "none"}</p>
+            <div className="table-wrap">
+              <table>
+                <caption className="sr-only">Node projection states and output references</caption>
+                <thead><tr><th scope="col">Node</th><th scope="col">State</th><th scope="col">Attempts</th><th scope="col">Output reference</th><th scope="col">Output hash</th><th scope="col">Error</th></tr></thead>
+                <tbody>
+                  {run.nodes.map((node) => (
+                    <tr key={node.id}>
+                      <th scope="row">{node.id}</th>
+                      <td>{node.state}</td>
+                      <td>{node.attempts}</td>
+                      <td><code className="break-code">{text(node.output_ref)}</code></td>
+                      <td><code className="break-code">{text(node.output_hash)}</code></td>
+                      <td>{text(node.error_class)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {run.nodes.some((node) => node.input_manifest && Object.keys(node.input_manifest).length > 0) && (
+              <div className="detail-grid">
+                {run.nodes.filter((node) => node.input_manifest && Object.keys(node.input_manifest).length > 0).map((node) => (
+                  <details key={node.id}><summary>{node.id} input manifest</summary><pre>{JSON.stringify(node.input_manifest, null, 2)}</pre></details>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="panel" aria-labelledby="attempts-title">
+            <h2 id="attempts-title">Attempt history</h2>
+            {attempts.length === 0 ? <p className="empty">No detailed attempts returned; node attempt counts are shown above.</p> : (
+              <div className="table-wrap"><table>
+                <caption className="sr-only">Activity attempt leases and outputs</caption>
+                <thead><tr><th scope="col">Node</th><th scope="col">Ordinal</th><th scope="col">Status</th><th scope="col">Lease</th><th scope="col">Input ref</th><th scope="col">Output ref</th><th scope="col">Started</th><th scope="col">Finished</th><th scope="col">Error</th></tr></thead>
+                <tbody>{attempts.map((attempt) => (
+                  <tr key={`${attempt.node_id}-${attempt.ordinal}`}>
+                    <th scope="row">{attempt.node_id}</th><td>{attempt.ordinal}</td><td>{attempt.status}</td>
+                    <td><code>{text(attempt.lease_id)}</code></td><td><code>{text(attempt.input_ref)}</code></td>
+                    <td><code>{text(attempt.output_ref)}</code></td><td>{text(attempt.started_at)}</td><td>{text(attempt.finished_at)}</td><td>{text(attempt.error_class)}</td>
+                  </tr>
+                ))}</tbody>
+              </table></div>
+            )}
+          </section>
+
+          <div className="two-column">
+            <section className="panel" aria-labelledby="effects-title">
+              <h2 id="effects-title">External effects</h2>
+              {run.effects.length === 0 ? <p className="empty">No effects recorded.</p> : run.effects.map((effect) => (
+                <article className="record" key={effect.effect_key}>
+                  <strong>{effect.status}</strong> · {text(effect.node_id)} · {text(effect.destination)}
+                  <code className="break-code">{effect.effect_key}</code>
+                  <small>Receipt: {text(effect.receipt_ref)}</small>
+                </article>
+              ))}
+            </section>
+            <section className="panel" aria-labelledby="approvals-title">
+              <h2 id="approvals-title">Approvals and rejected attempts</h2>
+              {run.approvals.length === 0 ? <p className="empty">No decisions recorded.</p> : run.approvals.map((approval, index) => (
+                <article className="record" key={`${approval.artifact_revision}-${approval.actor ?? "unknown"}-${index}`}>
+                  <strong>{text(approval.decision ?? approval.status)}</strong> · <code>{approval.artifact_revision}</code>
+                  <small>Actor: {text(approval.actor)} · Role: {text(approval.role)}</small>
+                  <small>Decided: {text(approval.decided_at)} · Expires: {text(approval.expires_at)}</small>
+                  {approval.reason && <small>Reason: {approval.reason}</small>}
+                </article>
+              ))}
+            </section>
+          </div>
+
+          {run.compensation_required.length > 0 && (
+            <section className="panel warning" aria-labelledby="compensation-title">
+              <h2 id="compensation-title">Explicit compensation required</h2>
+              <p>Cancellation or abandonment does not roll back remote systems. Review each completed effect and perform any declared compensation explicitly.</p>
+              <pre>{JSON.stringify(run.compensation_required, null, 2)}</pre>
+            </section>
+          )}
+
+          <section className="panel" aria-labelledby="events-title">
+            <h2 id="events-title">Event timeline</h2>
+            <ErrorMessage error={eventError} title="Event timeline" />
+            {events.length === 0 && !eventError ? <p className="empty">No events returned.</p> : (
+              <ol className="timeline">
+                {[...events].sort((a, b) => a.seq - b.seq).map((event) => (
+                  <li key={event.event_id}>
+                    <div className="event-heading"><strong>#{event.seq} {event.type}</strong><time dateTime={event.created_at}>{event.created_at}</time></div>
+                    <small>Event <code>{event.event_id}</code> · Schema {event.schema_version} · Trace <code>{event.trace_id}</code></small>
+                    <details><summary>Event payload</summary><pre>{JSON.stringify(event.payload, null, 2)}</pre></details>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </section>
+        </div>
+      )}
+    </>
+  );
+}
