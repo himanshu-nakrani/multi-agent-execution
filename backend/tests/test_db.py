@@ -76,3 +76,58 @@ def test_postgres_upgrade_reinspects_existing_columns_after_lock(monkeypatch):
 
     assert len(statements) == 1
     assert "pg_advisory_xact_lock" in statements[0]
+
+
+def test_sqlite_idempotency_actor_upgrade_is_idempotent(tmp_path):
+    database = create_engine(f"sqlite:///{tmp_path / 'idempotency.db'}")
+    try:
+        with database.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TABLE idempotency_record (id INTEGER PRIMARY KEY)"
+            )
+            db._upgrade_idempotency_columns(connection)
+        with database.begin() as connection:
+            db._upgrade_idempotency_columns(connection)
+        columns = {
+            column["name"]
+            for column in inspect(database).get_columns("idempotency_record")
+        }
+        assert "claim_actor" in columns
+    finally:
+        database.dispose()
+
+
+def test_init_db_locks_postgres_before_create_all(monkeypatch):
+    statements = []
+
+    class Connection:
+        dialect = SimpleNamespace(name="postgresql")
+
+        def exec_driver_sql(self, statement):
+            statements.append(statement)
+
+    class Transaction:
+        def __enter__(self):
+            return connection
+
+        def __exit__(self, *args):
+            return None
+
+    class Engine:
+        def begin(self):
+            return Transaction()
+
+    connection = Connection()
+    monkeypatch.setattr(db, "engine", Engine())
+    monkeypatch.setattr(
+        db.Base.metadata,
+        "create_all",
+        lambda bind: statements.append("create_all"),
+    )
+    monkeypatch.setattr(db, "_upgrade_effect_columns", lambda connection, lock: None)
+    monkeypatch.setattr(db, "_upgrade_idempotency_columns", lambda connection: None)
+
+    db.init_db()
+
+    assert "pg_advisory_xact_lock" in statements[0]
+    assert statements[1] == "create_all"

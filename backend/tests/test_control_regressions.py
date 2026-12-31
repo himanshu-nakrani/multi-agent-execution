@@ -421,6 +421,7 @@ def test_pending_decision_claim_recovers_without_exposing_status_zero(env: Any) 
                 request_hash=hash_value(payload),
                 response_status=0,
                 response_body={},
+                claim_actor="reviewer-a",
             )
         )
         session.commit()

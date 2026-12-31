@@ -69,7 +69,7 @@ class WorkflowLimits(APIModel):
 
 class WorkflowRegistration(APIModel):
     name: str = Field(min_length=1, max_length=128)
-    id: str | None = Field(default=None, max_length=128)
+    id: str | None = Field(default=None, min_length=1, max_length=128)
     nodes: list[WorkflowNode] = Field(min_length=1)
     limits: WorkflowLimits = Field(default_factory=WorkflowLimits)
 

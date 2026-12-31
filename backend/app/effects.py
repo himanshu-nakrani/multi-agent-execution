@@ -117,6 +117,59 @@ def _run_accepting_completion(*, tenant_id: str, run_id: str) -> Any:
     )
 
 
+def _lock_run(session: Session, *, tenant_id: str, run_id: str) -> Run | None:
+    return session.scalar(
+        select(Run)
+        .where(Run.tenant_id == tenant_id, Run.run_id == run_id)
+        .with_for_update()
+    )
+
+
+def resume_run_if_resolved(
+    session: Session, *, tenant_id: str, run_id: str
+) -> Run | None:
+    """Restore scheduling or an approval wait after rechecking every effect."""
+
+    run = _lock_run(session, tenant_id=tenant_id, run_id=run_id)
+    if (
+        run is None
+        or run.cancel_requested
+        or run.status in _TERMINAL_STATES
+        or run.status not in {"running", "needs_reconciliation", "waiting_for_approval"}
+    ):
+        return run
+    # The SELECT autoflushes the confirmed/reconciled effect. On PostgreSQL the
+    # row lock above serializes this recheck with every other resolution; on
+    # SQLite the effect write has already acquired the database write lock.
+    uncertain = session.scalar(
+        select(Effect.id)
+        .where(
+            Effect.tenant_id == tenant_id,
+            Effect.run_id == run_id,
+            Effect.status == "uncertain",
+        )
+        .limit(1)
+    )
+    if uncertain is None:
+        waiting_approval = session.scalar(
+            select(NodeAttempt.lease_id)
+            .where(
+                NodeAttempt.tenant_id == tenant_id,
+                NodeAttempt.run_id == run_id,
+                NodeAttempt.status == "waiting",
+            )
+            .limit(1)
+        )
+        run.status = (
+            "waiting_for_approval" if waiting_approval is not None else "running"
+        )
+        run.finished_at = None
+        # Callers expire their identity map after confirmation; flush the run
+        # transition now so that cleanup cannot discard the resume write.
+        session.flush()
+    return run
+
+
 def claim_effect(
     session_factory: sessionmaker[Session],
     *,
@@ -313,6 +366,12 @@ def confirm_effect_claim(
     reconciliation while retaining the original claim ownership for audit.
     """
 
+    # PostgreSQL must serialize the effect mutation and the all-effect recheck
+    # with other confirmations. On SQLite, do not open a read snapshot before
+    # the conditional effect write: that write acquires the database lock and
+    # makes the subsequent all-effect recheck current.
+    if session.get_bind().dialect.name != "sqlite":
+        _lock_run(session, tenant_id=tenant_id, run_id=run_id)
     current_lease = _current_lease_exists(
         tenant_id=tenant_id,
         run_id=run_id,
@@ -378,23 +437,10 @@ def confirm_effect_claim(
             )
         )
         attempt_completed = completed.rowcount == 1
-        if attempt_completed:
-            uncertain_remaining = select(Effect.id).where(
-                Effect.tenant_id == tenant_id,
-                Effect.run_id == run_id,
-                Effect.status == "uncertain",
-            ).exists()
-            session.execute(
-                update(Run)
-                .where(
-                    Run.tenant_id == tenant_id,
-                    Run.run_id == run_id,
-                    Run.cancel_requested.is_(False),
-                    Run.status.in_({"running", "needs_reconciliation"}),
-                    ~uncertain_remaining,
-                )
-                .values(status="running", finished_at=None)
-            )
+        # Even an already-completed attempt must recheck the run: a concurrent
+        # final confirmation may have committed its effect before this lock was
+        # acquired, and must not leave the run stranded in reconciliation.
+        resume_run_if_resolved(session, tenant_id=tenant_id, run_id=run_id)
         session.expire_all()
         return EffectConfirmation(
             status=effect.status,

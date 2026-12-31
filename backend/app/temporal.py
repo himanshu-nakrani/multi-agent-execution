@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -43,6 +44,7 @@ TERMINAL_STATES = frozenset(
 )
 NON_RETRYABLE_ERRORS = [
     "ToolNotAllowed",
+    "InputValidationError",
     "OutputValidationError",
     "AttemptCancelled",
     "BudgetExceeded",
@@ -50,6 +52,29 @@ NON_RETRYABLE_ERRORS = [
     "DecisionRejected",
     "ReconciliationRejected",
 ]
+
+_ACTIVITY_ERROR_CLASS_ALIASES = {
+    "ToolNotAllowed": "tool_not_allowed",
+    "OutputValidationError": "output_schema_invalid",
+    "InputValidationError": "input_schema_invalid",
+    "MockActivityFailure": "mock_failure",
+    "AttemptCancelled": "cancelled",
+}
+
+EFFECT_PENDING_RETRY_SECONDS = 1.0
+_CONFIRMABLE_EFFECT_MODES = frozenset({"dedup", "queryable"})
+_LOG = logging.getLogger(__name__)
+
+
+def signal_request_hash(run_id: str, signal: str, payload: dict[str, Any]) -> str:
+    """Hash the canonical signal body, excluding transport idempotency fields."""
+
+    body = {
+        key: copy.deepcopy(value)
+        for key, value in payload.items()
+        if key not in {"request_id", "request_hash"}
+    }
+    return hash_value([run_id, signal, body])
 
 
 class GatewayError(Exception):
@@ -284,14 +309,18 @@ def activity_error_info(exc: BaseException) -> dict[str, Any]:
     cause = getattr(exc, "cause", None) or exc
     details = list(getattr(cause, "details", []) or [])
     detail = details[0] if details and isinstance(details[0], dict) else {}
+    raw_error_class = str(
+        detail.get("error_class")
+        or detail.get("code")
+        or getattr(cause, "type", None)
+        or cause.__class__.__name__
+        or "activity_failed"
+    )[:128]
     return {
-        "error_class": str(
-            detail.get("error_class")
-            or detail.get("code")
-            or getattr(cause, "type", None)
-            or cause.__class__.__name__
-            or "activity_failed"
-        )[:128],
+        # Plain activity exceptions arrive through Temporal as type names,
+        # while the attempt writer stores the activity's canonical error_class.
+        # Normalize at this boundary so failure recording reuses that attempt.
+        "error_class": _ACTIVITY_ERROR_CLASS_ALIASES.get(raw_error_class, raw_error_class),
         "message": str(getattr(cause, "message", None) or str(cause)),
         "status_code": int(detail.get("status_code", 500) or 500),
         "code": str(detail.get("code") or getattr(cause, "type", None) or "activity_failed"),
@@ -321,6 +350,7 @@ class ExecutionWorkflow:
         self._observations: dict[str, dict[str, Any]] = {}
         self._seen_requests: set[str] = set()
         self._request_hashes: dict[str, str] = {}
+        self._request_fingerprints: dict[str, str] = {}
         self._request_conflicts: dict[tuple[str, str], dict[str, Any]] = {}
         self._retry_requests: dict[
             str, tuple[list[dict[str, Any]], dict[str, Any]]
@@ -328,6 +358,7 @@ class ExecutionWorkflow:
         self._duplicate_requests: set[str] = set()
         self._cancel_requested = False
         self._approval: dict[str, Any] | None = None
+        self._approval_wait: dict[str, Any] | None = None
         self._reconciliation: dict[str, Any] | None = None
         self._terminal_request: str | None = None
         self._artifact_revision: str | None = None
@@ -336,16 +367,16 @@ class ExecutionWorkflow:
 
     @workflow.signal(name=DECISION_SIGNAL)
     def decision(self, payload: dict[str, Any]) -> None:
-        self._enqueue(self._decisions, payload)
+        self._enqueue(self._decisions, payload, signal=DECISION_SIGNAL)
 
     @workflow.signal(name=CANCEL_SIGNAL)
     def cancel(self, payload: dict[str, Any]) -> None:
         self._cancel_requested = True
-        self._enqueue(self._cancels, payload)
+        self._enqueue(self._cancels, payload, signal=CANCEL_SIGNAL)
 
     @workflow.signal(name=RECONCILE_SIGNAL)
     def reconcile(self, payload: dict[str, Any]) -> None:
-        self._enqueue(self._reconciliations, payload)
+        self._enqueue(self._reconciliations, payload, signal=RECONCILE_SIGNAL)
 
     @workflow.query(name=OBSERVATION_QUERY)
     def observation(
@@ -381,14 +412,25 @@ class ExecutionWorkflow:
             "details": None,
         }
 
-    def _enqueue(self, queue: list[dict[str, Any]], payload: dict[str, Any]) -> None:
+    def _enqueue(
+        self,
+        queue: list[dict[str, Any]],
+        payload: dict[str, Any],
+        *,
+        signal: str,
+    ) -> None:
         request_id = str(payload.get("request_id") or "")
         if not request_id:
             return
-        request_hash = str(payload.get("request_hash") or hash_value(payload))
+        run_id = str(self._manifest.get("run_id") or payload.get("run_id") or "")
+        expected_hash = signal_request_hash(run_id, signal, payload)
+        # Keep the producer value as an observation alias for backwards
+        # compatibility, but never use it to decide whether payloads match.
+        request_hash = str(payload.get("request_hash") or expected_hash)
         if request_id in self._seen_requests:
             known_hash = self._request_hashes.get(request_id, request_hash)
-            if known_hash != request_hash:
+            known_fingerprint = self._request_fingerprints.get(request_id, expected_hash)
+            if known_hash != request_hash or known_fingerprint != expected_hash:
                 self._request_conflicts[(request_id, request_hash)] = (
                     self._conflict_observation(request_id)
                 )
@@ -408,6 +450,7 @@ class ExecutionWorkflow:
             return
         self._seen_requests.add(request_id)
         self._request_hashes[request_id] = request_hash
+        self._request_fingerprints[request_id] = expected_hash
         queue.append(copy.deepcopy(payload))
 
     def _complete(self, request_id: str, *, accepted: bool, **values: Any) -> None:
@@ -421,6 +464,21 @@ class ExecutionWorkflow:
             "accepted": accepted,
             **copy.deepcopy(values),
         }
+
+    def _requeue_pending(
+        self, queue: list[dict[str, Any]], excluded: set[str]
+    ) -> bool:
+        pending = [
+            (request_id, body)
+            for request_id, (retry_queue, body) in self._retry_requests.items()
+            if retry_queue is queue and request_id not in excluded
+        ]
+        for request_id, body in pending:
+            excluded.add(request_id)
+            self._retry_requests.pop(request_id, None)
+            self._duplicate_requests.discard(request_id)
+            queue.append(copy.deepcopy(body))
+        return bool(pending)
 
     def _retry_later(
         self,
@@ -553,13 +611,13 @@ class ExecutionWorkflow:
             if self._cancels:
                 terminal = await self._stop_and_settle(running, "cancelled")
                 running.clear()
-                if terminal:
+                if terminal and str(terminal.get("status") or "") in TERMINAL_STATES:
                     return terminal
                 continue
 
             if self._reconciliation and self._reconciliations:
                 terminal = await self._process_reconciliation(running)
-                if terminal:
+                if terminal and str(terminal.get("status") or "") in TERMINAL_STATES:
                     return terminal
                 continue
 
@@ -611,7 +669,11 @@ class ExecutionWorkflow:
 
             if self._terminal_request or self._reconciliation:
                 if not running:
-                    await workflow.wait_condition(lambda: self._has_signals())
+                    # Decisions remain queued while an independent effect is
+                    # reconciled; only cancellation or reconciliation can unblock.
+                    await workflow.wait_condition(
+                        lambda: bool(self._cancels or self._reconciliations)
+                    )
                 continue
 
             ready = [
@@ -669,9 +731,18 @@ class ExecutionWorkflow:
 
             approvals = [node for node in ready if node.get("type") == "approval"]
             if approvals and not running:
+                if self._approval_wait is not None and not self._has_signals():
+                    await workflow.wait_condition(lambda: self._has_signals())
+                    continue
+                # Re-enter with the retained approval context when a decision
+                # arrives or reconciliation releases the scheduler.
+                self._approval_wait = None
                 terminal = await self._run_approval(approvals[0])
                 if terminal:
-                    return terminal
+                    status = str(terminal.get("status") or "")
+                    if status in TERMINAL_STATES:
+                        return terminal
+                    self._approval_wait = terminal
                 continue
 
             if nodes and all(
@@ -748,51 +819,95 @@ class ExecutionWorkflow:
             "agent_result": result,
             "artifact_revision": self._artifact_revision or result["output_hash"],
         }
-        try:
-            return await self._activity(EFFECT_ACTIVITY, effect_payload, node=node)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if self._cancel_requested and not node.get("effect"):
-                return {"status": "cancelled"}
-            error = activity_error_info(exc)
-            return await self._activity(
-                UNCERTAIN_ACTIVITY,
+        mode = str((node.get("effect") or {}).get("mode", "dedup"))
+        while True:
+            try:
+                result = await self._activity(
+                    EFFECT_ACTIVITY, effect_payload, node=node
+                )
+                if result.get("status") != "pending":
+                    return result
+                error = {
+                    "error_class": "effect_pending",
+                    "message": "The effect owner has not committed an outcome",
+                }
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error = activity_error_info(exc)
+                status_code = int(error.get("status_code", 500) or 500)
+                definitive = 400 <= status_code < 500 and status_code not in {408, 429}
+                if mode in _CONFIRMABLE_EFFECT_MODES and not definitive:
+                    # Timeout, transport failure, retry exhaustion, and worker
+                    # loss do not prove that the publisher stopped. Re-drive
+                    # the same payload so its receipt is looked up first.
+                    await asyncio.sleep(EFFECT_PENDING_RETRY_SECONDS)
+                    continue
+            if mode not in _CONFIRMABLE_EFFECT_MODES or error.get("error_class") != "effect_pending":
+                return await self._activity(
+                    UNCERTAIN_ACTIVITY,
+                    {
+                        **effect_payload,
+                        "error_class": error["error_class"],
+                        "message": error["message"],
+                    },
+                    node=node,
+                )
+            await asyncio.sleep(EFFECT_PENDING_RETRY_SECONDS)
+
+    async def _run_approval(self, node: dict[str, Any]) -> dict[str, Any] | None:
+        resumed = bool(
+            self._approval is not None
+            and self._approval.get("node_id") == node["id"]
+        )
+        if resumed:
+            assert self._approval is not None
+            revision = str(self._approval["artifact_revision"])
+            expires_at = self._approval["expires_at"]
+        else:
+            manifest = build_input_manifest(
+                self._manifest.get("inputs") or {}, node, self._results
+            )
+            revision = approval_revision(node, manifest)
+            ttl = int(
+                (self._manifest.get("pinned", {}).get("policies") or {}).get(
+                    "approval_ttl_seconds", 86400
+                )
+            )
+            expires_at = workflow.now() + timedelta(seconds=max(1, ttl))
+            begun = await self._activity(
+                BEGIN_APPROVAL_ACTIVITY,
                 {
-                    **effect_payload,
-                    "error_class": error["error_class"],
-                    "message": error["message"],
+                    **self._identity(),
+                    "node_id": node["id"],
+                    "input_manifest": manifest,
+                    "missing_optional": missing_optional_inputs(node, manifest),
+                    "artifact_revision": revision,
+                    "expires_at": _iso(expires_at),
                 },
                 node=node,
             )
-
-    async def _run_approval(self, node: dict[str, Any]) -> dict[str, Any] | None:
-        manifest = build_input_manifest(self._manifest.get("inputs") or {}, node, self._results)
-        revision = approval_revision(node, manifest)
-        ttl = int(
-            (self._manifest.get("pinned", {}).get("policies") or {}).get(
-                "approval_ttl_seconds", 86400
-            )
-        )
-        expires_at = workflow.now() + timedelta(seconds=max(1, ttl))
-        begun = await self._activity(
-            BEGIN_APPROVAL_ACTIVITY,
-            {
-                **self._identity(),
+            self._approval = {
+                **begun,
                 "node_id": node["id"],
-                "input_manifest": manifest,
-                "missing_optional": missing_optional_inputs(node, manifest),
                 "artifact_revision": revision,
-                "expires_at": _iso(expires_at),
-            },
-            node=node,
-        )
+                "expires_at": expires_at,
+            }
         self._artifact_revision = revision
-        self._approval = {**begun, "node_id": node["id"], "artifact_revision": revision, "expires_at": expires_at}
+        retried_expiry: set[str] = set()
+        preserve_approval = False
         try:
             while True:
                 if self._cancels:
                     return await self._stop_and_settle({}, "cancelled")
+                if self._reconciliation:
+                    # Hand the independent effect back to the scheduler without
+                    # discarding this approval's ordinal, lease, or deadline.
+                    preserve_approval = True
+                    return {
+                        "status": "needs_reconciliation",
+                        "node_id": node["id"],
+                    }
                 if self._decisions:
                     payload = self._decisions.pop(0)
                     request_id = str(payload["request_id"])
@@ -831,8 +946,9 @@ class ExecutionWorkflow:
                         self._reject_observation(payload, error)
                         if error.get("code") == "approval_expired":
                             expired = await self._expire_approval(node, request_id)
-                            if expired.get("status") == "expired":
-                                return {"status": "expired"}
+                            status = str(expired.get("status") or "")
+                            if status in TERMINAL_STATES:
+                                return {"status": status}
                         continue
                     self._complete(
                         request_id,
@@ -856,7 +972,21 @@ class ExecutionWorkflow:
                 remaining = (expires_at - workflow.now()).total_seconds()
                 if remaining <= 0:
                     expired = await self._expire_approval(node)
-                    return {"status": str(expired.get("status") or "expired")}
+                    status = str(expired.get("status") or "expired")
+                    if status in TERMINAL_STATES:
+                        return {"status": status}
+                    if self._requeue_pending(self._decisions, retried_expiry):
+                        continue
+                    if expired.get("attempt_status") == "succeeded" and expired.get("output_ref"):
+                        self._results[node["id"]] = {
+                            "status": "succeeded",
+                            "output_ref": expired["output_ref"],
+                            "output_hash": expired.get("output_hash"),
+                            "reserved_usd": 0.0,
+                        }
+                        return None
+                    preserve_approval = True
+                    return {"status": status, "node_id": node["id"]}
                 try:
                     await workflow.wait_condition(
                         lambda: self._has_signals(),
@@ -865,9 +995,24 @@ class ExecutionWorkflow:
                     )
                 except asyncio.TimeoutError:
                     expired = await self._expire_approval(node)
-                    return {"status": str(expired.get("status") or "expired")}
+                    status = str(expired.get("status") or "expired")
+                    if status in TERMINAL_STATES:
+                        return {"status": status}
+                    if self._requeue_pending(self._decisions, retried_expiry):
+                        continue
+                    if expired.get("attempt_status") == "succeeded" and expired.get("output_ref"):
+                        self._results[node["id"]] = {
+                            "status": "succeeded",
+                            "output_ref": expired["output_ref"],
+                            "output_hash": expired.get("output_hash"),
+                            "reserved_usd": 0.0,
+                        }
+                        return None
+                    preserve_approval = True
+                    return {"status": status, "node_id": node["id"]}
         finally:
-            self._approval = None
+            if not preserve_approval:
+                self._approval = None
 
     def _approval_payload(self) -> dict[str, Any]:
         assert self._approval is not None
@@ -882,7 +1027,11 @@ class ExecutionWorkflow:
     async def _expire_approval(
         self, node: dict[str, Any], request_id: str = ""
     ) -> dict[str, Any]:
-        payload = {**self._identity(), **self._approval_payload()}
+        payload = {
+            **self._identity(),
+            **self._approval_payload(),
+            "include_attempt": True,
+        }
         if request_id:
             payload = self._with_request_fingerprint(payload, request_id)
         return await self._activity(
@@ -980,6 +1129,11 @@ class ExecutionWorkflow:
             resolution=resolution,
         )
         self._reconciliation = None
+        if (
+            self._approval_wait is not None
+            and self._approval_wait.get("status") == "needs_reconciliation"
+        ):
+            self._approval_wait = None
         if self._terminal_request:
             terminal = await self._stop_and_settle(running, self._terminal_request)
             running.clear()
@@ -1133,6 +1287,7 @@ class TemporalGateway:
         self._observation_timeout = observation_timeout
         self._bridge: _EventLoopBridge | None = None
         self._closed = False
+        self.last_recovery_failures: list[str] = []
 
     def _get_bridge(self) -> _EventLoopBridge:
         if self._closed:
@@ -1178,6 +1333,46 @@ class TemporalGateway:
                 "cancel_requested": run.cancel_requested,
             }
 
+    def _record_workflow_outcome(
+        self,
+        run_id: str,
+        *,
+        run_status: str,
+        workflow_status: str,
+        error_class: str | None,
+        message: str,
+    ) -> None:
+        """Settle a queued projection when an existing execution owns its ID."""
+
+        from sqlalchemy import select
+
+        from .events import append_event
+        from .models import Run
+
+        with self._session_factory() as session:
+            run = session.scalar(
+                select(Run).where(Run.run_id == run_id).with_for_update()
+            )
+            if run is None or run.status != "queued":
+                return
+            now = datetime.now(timezone.utc)
+            run.status = run_status
+            run.started_at = run.started_at or now
+            run.finished_at = None if run_status == "running" else now
+            append_event(
+                session,
+                run,
+                "run.started" if run_status == "running" else f"run.{run_status}",
+                {
+                    "workflow_id": run.workflow_id,
+                    "workflow_status": workflow_status,
+                    "error_class": error_class,
+                    "message": message,
+                    "existing_execution": True,
+                },
+            )
+            session.commit()
+
     def start_run(self, run_id: str) -> None:
         run = self._run_snapshot(run_id)
         if run["status"] != "queued":
@@ -1191,26 +1386,121 @@ class TemporalGateway:
             "task_queue": self._settings.temporal_task_queue,
         }
 
-        async def start(client: Any) -> None:
+        async def start(client: Any) -> dict[str, Any] | None:
             from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
             from temporalio.exceptions import WorkflowAlreadyStartedError
 
-            try:
+            async def start_with_policy(policy: Any) -> None:
                 await client.start_workflow(
                     WORKFLOW_NAME,
                     arg=manifest,
                     id=run_id,
                     task_queue=self._settings.temporal_task_queue,
-                    id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+                    id_reuse_policy=policy,
                     id_conflict_policy=WorkflowIDConflictPolicy.FAIL,
                     rpc_timeout=timedelta(seconds=10),
                 )
-            except WorkflowAlreadyStartedError:
-                # Workflow ID is the server-generated run ID. Replaying or
-                # retrying this gateway call must never create a second run.
-                return
 
-        self._call(start, timeout=15)
+            async def existing_status() -> str:
+                description = await client.get_workflow_handle(run_id).describe()
+                status = description.status
+                return str(getattr(status, "name", status) or "UNKNOWN").upper()
+
+            def outcome(
+                run_status: str,
+                workflow_status: str,
+                error_class: str | None,
+                message: str,
+            ) -> dict[str, Any]:
+                return {
+                    "run_status": run_status,
+                    "workflow_status": workflow_status,
+                    "error_class": error_class,
+                    "message": message,
+                }
+
+            def ambiguous_status(workflow_status: str = "UNKNOWN") -> GatewayError:
+                return GatewayError(
+                    504,
+                    "signal_observation_timeout",
+                    "The existing workflow execution status was not observed; the start outcome is ambiguous",
+                    {"run_id": run_id, "workflow_status": workflow_status},
+                )
+
+            try:
+                await start_with_policy(WorkflowIDReusePolicy.REJECT_DUPLICATE)
+                return None
+            except WorkflowAlreadyStartedError:
+                pass
+
+            try:
+                status = await existing_status()
+            except Exception as exc:
+                raise ambiguous_status() from exc
+
+            if status in {"FAILED", "TIMED_OUT"}:
+                try:
+                    # Only failed/timed-out executions are eligible for ID reuse.
+                    await start_with_policy(
+                        WorkflowIDReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY
+                    )
+                    return None
+                except WorkflowAlreadyStartedError:
+                    # A concurrent recoverer may have won the start race. Read
+                    # the current owner before deciding the projection outcome.
+                    try:
+                        status = await existing_status()
+                    except Exception as exc:
+                        raise ambiguous_status() from exc
+
+            if status in {"RUNNING", "PAUSED"}:
+                return outcome(
+                    "running",
+                    status,
+                    None,
+                    "An active execution already owns this workflow ID",
+                )
+            if status == "COMPLETED":
+                try:
+                    result = await client.get_workflow_handle(run_id).result()
+                except Exception as exc:
+                    raise ambiguous_status(status) from exc
+                # ExecutionWorkflow returns normally with {"status": "failed"}
+                # for graph/activity failures. Temporal COMPLETED therefore
+                # does not prove application success; read the explicit result.
+                app_status = str(
+                    result.get("status") if isinstance(result, dict) else ""
+                ).lower()
+                if app_status not in TERMINAL_STATES:
+                    raise ambiguous_status(status)
+                return outcome(
+                    app_status,
+                    status,
+                    None
+                    if app_status == "succeeded"
+                    else str(
+                        result.get("error_class") or "workflow_id_conflict"
+                    ),
+                    "The closed workflow returned its explicit application status",
+                )
+            terminal = {
+                "FAILED": "failed",
+                "TIMED_OUT": "failed",
+                "CANCELED": "cancelled",
+                "TERMINATED": "abandoned",
+            }.get(status)
+            if terminal is not None:
+                return outcome(
+                    terminal,
+                    status,
+                    "workflow_id_conflict",
+                    "The workflow ID already belongs to a closed execution",
+                )
+            raise ambiguous_status(status)
+
+        outcome = self._call(start, timeout=35)
+        if outcome is not None:
+            self._record_workflow_outcome(run_id, **outcome)
 
     def decide(
         self,
@@ -1339,12 +1629,25 @@ class TemporalGateway:
                 )
         else:
             request_id = uuid.uuid4().hex
-        request_hash = hash_value([run_id, signal, payload])
+        request_hash = signal_request_hash(run_id, signal, payload)
         body = {
             **payload,
             "request_id": request_id,
             "request_hash": request_hash,
         }
+
+        def ambiguous() -> GatewayError:
+            return GatewayError(
+                504,
+                "signal_observation_timeout",
+                "The signal was sent but its workflow transition was not observed before the deadline",
+                {"run_id": run_id, "request_id": request_id},
+            )
+
+        def conclusive(observed: dict[str, Any]) -> dict[str, Any]:
+            if observed.get("state") == "unknown":
+                raise ambiguous()
+            return observed
 
         async def signal_and_observe(client: Any) -> dict[str, Any]:
             from temporalio.service import RPCError, RPCStatusCode
@@ -1365,10 +1668,10 @@ class TemporalGateway:
                         RPCStatusCode.DEADLINE_EXCEEDED,
                     }:
                         raise
-                    return {"state": "pending"}
+                    return {"state": "unknown", "request_id": request_id}
 
             if stable_request:
-                observed = await query_observation()
+                observed = conclusive(await query_observation())
                 if observed.get("state") == "completed":
                     return observed
                 if new_request_error is not None and not observed.get("seen", False):
@@ -1376,19 +1679,25 @@ class TemporalGateway:
             await handle.signal(signal, arg=body, rpc_timeout=timedelta(seconds=10))
             deadline = time.monotonic() + self._observation_timeout
             while True:
-                observed = await query_observation()
+                observed = conclusive(await query_observation())
                 if observed.get("state") == "completed":
                     return observed
                 if time.monotonic() >= deadline:
-                    raise GatewayError(
-                        504,
-                        "signal_observation_timeout",
-                        "The signal was sent but its workflow transition was not observed before the deadline",
-                        {"run_id": run_id, "request_id": request_id},
-                    )
+                    raise ambiguous()
                 await asyncio.sleep(0.05)
 
-        observed = self._call(signal_and_observe)
+        try:
+            observed = self._call(signal_and_observe)
+        except GatewayError:
+            raise
+        except TimeoutError as exc:
+            # The bridge's total deadline can expire after Temporal accepted
+            # the signal. Never expose it as an unclassified internal error.
+            raise ambiguous() from exc
+        except Exception as exc:
+            # Closed handles and RPC failures are inconclusive at this boundary;
+            # stable request IDs make a control-plane retry safe.
+            raise ambiguous() from exc
         if not observed.get("accepted", False):
             raise GatewayError(
                 int(observed.get("status_code", 409)),
@@ -1399,7 +1708,7 @@ class TemporalGateway:
         return observed
 
     def recover(self) -> None:
-        """Restart every queued run; Temporal workflow IDs deduplicate racers."""
+        """Restart every queued run without one failure aborting the others."""
 
         from sqlalchemy import select
 
@@ -1416,8 +1725,19 @@ class TemporalGateway:
                     .order_by(Run.created_at, Run.run_id)
                 )
             )
+        failures: list[str] = []
         for run_id in run_ids:
-            self.start_run(run_id)
+            try:
+                self.start_run(run_id)
+            except Exception:
+                failures.append(run_id)
+                _LOG.exception("Failed to recover Temporal run %s", run_id)
+        self.last_recovery_failures = failures
+        if failures:
+            _LOG.error(
+                "Temporal recovery failed for run IDs: %s",
+                ", ".join(failures),
+            )
 
     def close(self) -> None:
         if self._closed:
@@ -1462,4 +1782,5 @@ __all__ = [
     "retry_policy_for_node",
     "budget_error",
     "activity_error_info",
+    "signal_request_hash",
 ]

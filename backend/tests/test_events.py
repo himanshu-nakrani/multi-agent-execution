@@ -101,3 +101,32 @@ def test_append_autoflushes_a_new_run_before_allocating(tmp_path):
         assert run.last_event_seq == 1
         assert run.projection_seq == 1
     database.dispose()
+
+
+def test_append_uses_status_returned_under_the_allocation_lock(tmp_path):
+    database = create_engine(f"sqlite:///{tmp_path / 'status.db'}")
+    Base.metadata.create_all(database)
+    sessions = sessionmaker(bind=database, class_=Session, expire_on_commit=False)
+    with sessions() as session:
+        session.add(make_run("run_status"))
+        session.commit()
+
+    with sessions() as stale:
+        run = stale.get(Run, "run_status")
+        assert run.status == "running"
+        stale.commit()  # Retain the stale identity-map value without a read lock.
+        with sessions() as writer:
+            locked = writer.get(Run, "run_status")
+            locked.status = "cancelled"
+            locked.cancel_requested = True
+            writer.commit()
+
+        event = append_event(stale, run, "approval.rejected", projection="always")
+        stale.commit()
+        assert event.payload["run_status"] == "cancelled"
+        assert run.status == "cancelled"
+
+    with sessions() as session:
+        persisted = session.scalar(select(Event).where(Event.run_id == "run_status"))
+        assert persisted.payload["run_status"] == "cancelled"
+    database.dispose()

@@ -247,6 +247,7 @@ carry `tenant_id`; every query is tenant-scoped server-side.
 | Table | Key columns | Uniqueness / constraints |
 |---|---|---|
 | `agent_definition` | `id, revision, tenant_id, input_schema, output_schema, tool_allowlist, resource_limits` | PK `(id, revision)`; immutable once referenced |
+| `workflow_identity` | `tenant_id, id, name` | PK `(tenant_id, id)`; unique `(tenant_id, name)`; one name per ID |
 | `workflow_definition` | `id, revision, tenant_id, graph_ref, graph_hash, created_by` | PK `(id, revision)`; `graph_ref` → object storage |
 | `run_view` (projection) | `run_id, engine_id, tenant_id, definition_id, definition_revision, status, last_event_seq, cost_reserved, cost_spent, started_at, finished_at` | PK `run_id`; unique `engine_id`; rebuildable |
 | `node_attempt` | `run_id, node_id, ordinal, lease_id, status, input_ref, output_ref, output_hash, started_at, finished_at, error_class` | PK `(run_id, node_id, ordinal)` |

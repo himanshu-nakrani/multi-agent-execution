@@ -213,7 +213,7 @@ See the [operator runbook](docs/RUNBOOK.md) for state transitions, cancellation 
 
 Relative database and artifact paths are resolved from the process working directory. The Make targets run backend commands from `backend/`.
 
-After upgrading an existing deployment, restart the API before launching runs so its idempotent initialization creates new tables such as `tenant_budget` and applies effect-column upgrades. The API and worker must share the same database and artifact storage.
+After upgrading an existing deployment, restart the API before launching runs so its idempotent initialization creates new identity/budget tables and applies actor/claim-column upgrades. The API and worker must share the same database and artifact storage.
 
 ## HTTP API
 
@@ -242,7 +242,9 @@ curl \
   http://localhost:8000/v1/runs
 ```
 
-Use an `Idempotency-Key` header on every POST, including definition registration, run creation, rerun, decisions, cancellation, and reconciliation. Reusing a key with a different payload returns a conflict rather than performing a second operation. Concurrent retries share a durable claim and replay the first completed response.
+Use an `Idempotency-Key` header on every POST, including definition registration, run creation, rerun, decisions, cancellation, and reconciliation. Reusing a key with a different payload returns a conflict rather than performing a second operation. Successful responses and domain errors are replayed durably. Pending gateway claims are bound to their original actor; retry an ambiguous `504 signal_observation_timeout` with the same actor, key, and payload so the stable request ID can resolve the original signal.
+
+Workflow names and explicitly supplied workflow IDs form a tenant-scoped one-to-one identity. Name-only registration adopts the existing ID and allocates a new revision when the graph changes. Conflicting names, IDs, or ambiguous legacy mappings return `409` rather than silently creating another identity.
 
 Run listing accepts `offset` and `limit`; event history accepts `after_seq` and `limit`. The console follows these pages, deduplicates events by sequence, and prevents stale overlapping polls from replacing newer state.
 
@@ -280,9 +282,9 @@ npm --prefix frontend run typecheck
 npm --prefix frontend run build
 ```
 
-The backend tests use isolated databases and deterministic activities. Coverage includes graph validation, tenant isolation, concurrent launch and rerun idempotency, parallel joins, approval expiry, stale leases, exact budget accounting, worker restart recovery, effect claims, and ambiguous publication.
+The **176 backend tests** use isolated databases and deterministic activities. Coverage includes graph validation, tenant isolation, custom workflow identity races, durable registration-error replay, actor-bound pending claims, concurrent launch and rerun idempotency, parallel joins, approval expiry, stale leases, exact budget accounting, worker restart recovery, effect claims, and ambiguous publication.
 
-The real Temporal worker and API have also been exercised with `WorkflowEnvironment.start_local()` and a scratch PostgreSQL database through approval, non-confirmable reconciliation, rejection, cancellation, and six-way concurrent approval. Additional loops cover concurrent registration and mutation replay, atomic event allocation, two-process Postgres migration, and browser-driven recovery. Docker Compose has been statically validated but was not launched in the development environment.
+The real Temporal worker and API have also been exercised with `WorkflowEnvironment.start_local()` and a scratch PostgreSQL database through approval, non-confirmable reconciliation, rejection, cancellation, and six-way concurrent approval. Additional live loops cover custom-ID races, durable error replay, accepted-signal timeout and same-actor recovery, one-attempt deterministic input failure, activity retry after a committed destination write, result-aware closed-workflow recovery without duplicate executions, concurrent final confirmations, two-process Postgres migration, and browser-driven recovery. Docker Compose has been statically validated but was not launched in the development environment.
 
 ## Current boundaries
 
@@ -290,6 +292,7 @@ The real Temporal worker and API have also been exercised with `WorkflowEnvironm
 - Artifacts use filesystem storage. Shared object storage is required when workers do not share a filesystem.
 - Authentication is a fixed demo verifier, not JWT/OIDC or another production identity system.
 - Concurrency caps are process-local; multiple worker replicas multiply them. Cross-process fair queueing remains deployment work.
+- Automatic rebuilding of Temporal projections from workflow history is not implemented. The local rebuild helper reads only the local event log.
 - A database constraint cannot prove that a remote side effect happened exactly once. Destination deduplication, receipt lookup, or explicit reconciliation remains necessary.
 - No 500-workflow/100-failure campaign has been run, and no p95 recovery-time or fairness-target result is claimed.
 

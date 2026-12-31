@@ -31,36 +31,48 @@ def get_db() -> Generator[Session, None, None]:
         yield session
 
 
-def _upgrade_effect_columns(connection) -> None:
-    # Postgres advisory transaction locks serialize concurrent application
-    # processes. Inspect only after acquiring the lock so the loser sees the
-    # winner's committed columns. SQLite retains its original lightweight path.
+def _lock_schema(connection) -> None:
+    # Keep the original lock keys so old and new application processes exclude
+    # one another during a rolling upgrade. The lock covers create_all too:
+    # checking for a missing table and creating it must be one locked operation.
     if connection.dialect.name == "postgresql":
         connection.exec_driver_sql(
             "SELECT pg_advisory_xact_lock("
             "hashtext('multi-agent-execution'), hashtext('effect-column-upgrade'))"
         )
-    columns = {
-        column["name"] for column in inspect(connection).get_columns("effect")
-    }
-    additions = {
-        "claim_lease_id": "VARCHAR(64)",
-        "claim_ordinal": "INTEGER",
-    }
+
+
+def _upgrade_columns(connection, table: str, additions: dict[str, str]) -> None:
+    columns = {column["name"] for column in inspect(connection).get_columns(table)}
     for name, column_type in additions.items():
         if name not in columns:
             connection.exec_driver_sql(
-                f"ALTER TABLE effect ADD COLUMN {name} {column_type}"
+                f"ALTER TABLE {table} ADD COLUMN {name} {column_type}"
             )
+
+
+def _upgrade_effect_columns(connection, *, lock: bool = True) -> None:
+    if lock:
+        _lock_schema(connection)
+    _upgrade_columns(
+        connection,
+        "effect",
+        {"claim_lease_id": "VARCHAR(64)", "claim_ordinal": "INTEGER"},
+    )
+
+
+def _upgrade_idempotency_columns(connection) -> None:
+    _upgrade_columns(connection, "idempotency_record", {"claim_actor": "VARCHAR(128)"})
 
 
 def init_db() -> None:
     # Importing models registers every table before create_all.
     from . import models  # noqa: F401
 
-    Base.metadata.create_all(bind=engine)
-
-    # create_all does not alter existing tables. Keep this small, idempotent
-    # upgrade beside it so both SQLite and Postgres gain nullable claim ownership.
+    # Table creation and alterations share one transaction and, on Postgres,
+    # one advisory lock. A second process re-inspects only after the first commit.
     with engine.begin() as connection:
-        _upgrade_effect_columns(connection)
+        _lock_schema(connection)
+        Base.metadata.create_all(bind=connection)
+        _upgrade_effect_columns(connection, lock=False)
+        _upgrade_idempotency_columns(connection)

@@ -32,11 +32,15 @@ def append_event(
         update(Run)
         .where(Run.tenant_id == run.tenant_id, Run.run_id == run.run_id)
         .values(last_event_seq=func.coalesce(Run.last_event_seq, 0) + 1)
-        .returning(Run.last_event_seq, Run.projection_seq)
+        .returning(Run.last_event_seq, Run.projection_seq, Run.status)
     ).one()
-    seq, projected_seq = allocated
+    seq, projected_seq, locked_status = allocated
+    # The identity map may contain a status read before another process
+    # committed cancellation or a decision. Use the row state returned by the
+    # same locked UPDATE for both the event payload and subsequent projection.
+    run.status = locked_status
     body = deepcopy(payload or {})
-    body.setdefault("run_status", run.status)
+    body.setdefault("run_status", locked_status)
     event = Event(
         event_id=f"evt_{hash_value([run.run_id, seq])[:32]}",
         run_id=run.run_id,

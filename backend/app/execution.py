@@ -38,6 +38,7 @@ from .effects import (
     claim_effect,
     confirm_effect_claim,
     recover_effect_claim,
+    resume_run_if_resolved,
 )
 from .events import append_event
 from .models import Approval, CostLedger, Effect, Event, NodeAttempt, Run
@@ -1750,18 +1751,9 @@ class LocalEngine:
                     attempt.error_class = None
                     attempt.finished_at = now
                 if not run.cancel_requested and run.status not in TERMINAL_STATES:
-                    uncertain_remaining = session.scalar(
-                        select(Effect.id)
-                        .where(
-                            Effect.run_id == run_id,
-                            Effect.tenant_id == run.tenant_id,
-                            Effect.status == "uncertain",
-                        )
-                        .limit(1)
-                    )
-                    if uncertain_remaining is None:
-                        run.status = "running"
-                        run.finished_at = None
+                    run = resume_run_if_resolved(
+                        session, tenant_id=run.tenant_id, run_id=run.run_id
+                    ) or run
                 self._append_event(
                     session,
                     run,

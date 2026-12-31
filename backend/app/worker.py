@@ -35,7 +35,7 @@ from .effects import (
     WorkerCrash,
     claim_effect,
     confirm_effect_claim,
-    recover_effect_claim,
+    resume_run_if_resolved,
 )
 from .events import append_event
 from .models import Approval, CostLedger, Effect, Event, IdempotencyRecord, NodeAttempt, Run
@@ -817,6 +817,22 @@ class TemporalActivities:
                 status = "needs_reconciliation"
             return self._effect_result(agent_result, status, effect, run)
 
+    def _pending_effect(self, payload: dict[str, Any], effect_key: str) -> dict[str, Any]:
+        with self.session_factory() as session:
+            run = self._run(session, payload)
+            effect = session.scalar(
+                select(Effect).where(
+                    Effect.tenant_id == run.tenant_id,
+                    Effect.run_id == run.run_id,
+                    Effect.effect_key == effect_key,
+                )
+            )
+            if effect is None:
+                _reject(404, "effect_not_found", "Effect not found for this run")
+            return self._effect_result(
+                payload["agent_result"], "pending", effect, run
+            )
+
     def _await_duplicate_effect(
         self,
         payload: dict[str, Any],
@@ -861,33 +877,13 @@ class TemporalActivities:
                 )
             if status in {"uncertain", "abandoned"}:
                 return self.mark_effect_uncertain(payload)
-            if status != "started" or time.monotonic() >= deadline:
-                # Recover only the matching still-started claim. If the owner
-                # confirmed while we waited, its result wins instead of being
-                # overwritten by a synthetic uncertainty transition.
-                with self.session_factory() as session:
-                    recovered = recover_effect_claim(
-                        session,
-                        tenant_id=tenant_id,
-                        effect_key=effect_key,
-                        ordinal=ordinal,
-                        lease_id=lease_id,
-                        mode=mode,
-                    )
-                    session.commit()
-                if recovered.status in {"confirmed", "reconciled"}:
-                    return self._confirm_receipt(
-                        payload,
-                        {
-                            "effect_key": effect_key,
-                            "receipt_ref": recovered.receipt_ref,
-                            "artifact_revision": artifact_revision,
-                            "destination": recovered.destination or destination,
-                            "deduplicated": True,
-                        },
-                    )
-                return self.mark_effect_uncertain(payload)
-            time.sleep(DUPLICATE_CLAIM_POLL_SECONDS)
+            if status == "started" and time.monotonic() < deadline:
+                time.sleep(DUPLICATE_CLAIM_POLL_SECONDS)
+                continue
+            # A duplicate wait says nothing about whether the owner stopped.
+            # Preserve its claim and let the workflow durably re-drive the same
+            # payload, which looks up the receipt before any further publish.
+            return self._pending_effect(payload, effect_key)
 
     @activity.defn(name=EFFECT_ACTIVITY)
     def execute_effect(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -988,7 +984,9 @@ class TemporalActivities:
                 artifact_revision=str(artifact_revision),
                 destination=destination,
             )
-        if claim.status in {"uncertain", "abandoned", "stale", "pending"}:
+        if claim.status == "pending":
+            return self._pending_effect(payload, key)
+        if claim.status in {"uncertain", "abandoned", "stale"}:
             return self.mark_effect_uncertain(payload)
         if claim.status == "missing":
             _reject(404, "effect_not_found", "Effect not found for this run")
@@ -1022,16 +1020,19 @@ class TemporalActivities:
             receipt = self.outbox.publish(**publish_args)
             return self._confirm_receipt(payload, receipt)
         except LostAcknowledgement:
+            if mode == "non_confirmable":
+                return self.mark_effect_uncertain(payload)
             if mode == "dedup":
                 recovered = self.outbox.publish(
                     **{**publish_args, "lose_ack": False, "crash_after_accept": False}
                 )
                 return self._confirm_receipt(payload, recovered)
-            if mode == "queryable":
-                recovered = self.outbox.lookup(tenant_id, key, mode=mode)
-                if recovered is not None:
-                    return self._confirm_receipt(payload, recovered)
-            return self.mark_effect_uncertain(payload)
+            recovered = self.outbox.lookup(tenant_id, key, mode=mode)
+            if recovered is not None:
+                return self._confirm_receipt(payload, recovered)
+            # A missing query result after a lost acknowledgement is still
+            # ambiguous. Keep the claim and re-drive lookup through the workflow.
+            return self._pending_effect(payload, key)
         except WorkerCrash:
             if mode == "non_confirmable":
                 return self.mark_effect_uncertain(payload)
@@ -1362,8 +1363,6 @@ class TemporalActivities:
     def expire_approval(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self.session_factory() as session:
             run = self._run(session, payload)
-            if run.status != "waiting_for_approval":
-                return {"status": run.status}
             lease_id = str(payload["lease_id"])
             attempt = session.scalar(
                 select(NodeAttempt).where(
@@ -1375,13 +1374,26 @@ class TemporalActivities:
                 )
             )
             latest = self._latest_attempt(session, run, str(payload["node_id"]))
-            if (
-                attempt is None
-                or attempt.status != "waiting"
-                or latest is None
-                or latest.lease_id != lease_id
-            ):
-                return {"status": run.status}
+            current = bool(
+                attempt is not None
+                and latest is not None
+                and latest.lease_id == lease_id
+            )
+
+            def result() -> dict[str, Any]:
+                body: dict[str, Any] = {"status": run.status}
+                if payload.get("include_attempt") and current and attempt is not None:
+                    body.update(
+                        attempt_status=attempt.status,
+                        output_ref=attempt.output_ref,
+                        output_hash=attempt.output_hash,
+                    )
+                return body
+
+            if run.status != "waiting_for_approval":
+                return result()
+            if not current or attempt is None or attempt.status != "waiting":
+                return result()
             now = _now()
             attempt.status = "expired"
             attempt.error_class = "approval_expired"
@@ -1399,7 +1411,7 @@ class TemporalActivities:
                 },
             )
             session.commit()
-            return {"status": run.status}
+            return result()
 
     @activity.defn(name=CANCEL_ACTIVITY)
     def cancel_execution(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1509,7 +1521,9 @@ class TemporalActivities:
                 elif resolution == "abandoned":
                     run.status = "abandoned"
                 else:
-                    run.status = "running"
+                    run = resume_run_if_resolved(
+                        session, tenant_id=run.tenant_id, run_id=run.run_id
+                    ) or run
                 run.finished_at = now if run.status in TERMINAL_STATES else None
                 self._append_event(
                     session,

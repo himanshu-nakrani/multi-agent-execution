@@ -8,7 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -27,6 +27,7 @@ from .models import (
     Run,
     TenantBudget,
     WorkflowDefinition,
+    WorkflowIdentity,
 )
 from .projection import TERMINAL_STATES, compensation_required
 from .schemas import (
@@ -101,15 +102,22 @@ class ControlPlane:
     ) -> tuple[str | None, str]:
         body = deepcopy(payload)
         body_key = body.pop("idempotency_key", None)
-        if header_key and body_key and header_key != body_key:
+        for candidate in (header_key, body_key):
+            if candidate is not None and (
+                not isinstance(candidate, str) or not 1 <= len(candidate) <= 128
+            ):
+                raise api_error(
+                    422,
+                    "invalid_idempotency_key",
+                    "Idempotency keys must contain 1-128 characters",
+                )
+        if header_key is not None and body_key is not None and header_key != body_key:
             raise api_error(
                 409,
                 "idempotency_key_mismatch",
                 "Header and body idempotency keys must match",
             )
-        key = header_key or body_key
-        if key is not None and not 1 <= len(key) <= 128:
-            raise api_error(422, "invalid_idempotency_key", "Idempotency keys must contain 1-128 characters")
+        key = header_key if header_key is not None else body_key
         return key, hash_value(body)
 
     def _idempotency_record(
@@ -129,6 +137,17 @@ class ControlPlane:
                 409,
                 "idempotency_conflict",
                 "The idempotency key was already used with a different payload",
+                {"operation": operation},
+            )
+        if (
+            record is not None
+            and record.response_status == 0
+            and record.claim_actor != identity.actor
+        ):
+            raise api_error(
+                409,
+                "idempotency_conflict",
+                "The pending idempotency claim has a different or unverifiable actor",
                 {"operation": operation},
             )
         return record
@@ -151,6 +170,7 @@ class ControlPlane:
                     request_hash=request_hash,
                     response_status=status,
                     response_body=deepcopy(body),
+                    claim_actor=identity.actor,
                 )
             )
 
@@ -173,7 +193,7 @@ class ControlPlane:
         # payload races it. Without a key, the canonical payload is the retry
         # identity. The operation includes the run ID where appropriate.
         discriminator = key if key is not None else request_hash
-        digest = hash_value([identity.tenant_id, operation, discriminator])
+        digest = hash_value([identity.tenant_id, identity.actor, operation, discriminator])
         return f"req_{digest[:32]}"
 
     def _recorded_replay(
@@ -255,6 +275,7 @@ class ControlPlane:
             .where(
                 IdempotencyRecord.id == record.id,
                 IdempotencyRecord.response_status == 0,
+                IdempotencyRecord.claim_actor == identity.actor,
             )
             .values(response_status=response[0], response_body=deepcopy(response[1]))
         )
@@ -284,6 +305,54 @@ class ControlPlane:
             }
         return exc.status_code, {"detail": detail}
 
+    def _record_registration_error(
+        self,
+        identity: Identity,
+        operation: str,
+        key: str | None,
+        request_hash: str,
+        exc: HTTPException,
+    ) -> tuple[int, dict[str, Any]] | None:
+        """Roll back partial definition writes, then durably record a domain error."""
+
+        self._reset_session()
+        replay = self._recorded_replay(identity, operation, key, request_hash)
+        if replay is not None or key is None:
+            return replay
+        # Do not upgrade a SQLite read transaction while another registrar
+        # may hold the write lock; the unique key resolves any resulting race.
+        self._reset_session()
+        try:
+            self._store_idempotency(
+                identity,
+                operation,
+                key,
+                request_hash,
+                *self._error_response(exc),
+            )
+            self.session.commit()
+        except IntegrityError:
+            self._reset_session()
+            replay = self._recorded_replay(identity, operation, key, request_hash)
+            if replay is not None:
+                return replay
+            raise
+        return None
+
+    @staticmethod
+    def _definitive_gateway_error(exc: HTTPException) -> bool:
+        """Only a completed domain rejection may finish an idempotency claim."""
+
+        detail = exc.detail
+        code = detail.get("code") if isinstance(detail, dict) else None
+        if code == "signal_observation_timeout":
+            return False
+        return (
+            400 <= exc.status_code < 500
+            and exc.status_code not in {408, 429}
+            and bool(code)
+        )
+
     def _record_error(
         self,
         identity: Identity,
@@ -312,6 +381,8 @@ class ControlPlane:
         """Durably record a successful response produced without a gateway call."""
 
         if key is None:
+            # Early workflow replies may still have lazily inserted an identity.
+            self.session.commit()
             return response
         self._store_idempotency(
             identity, operation, key, request_hash, response[0], response[1]
@@ -397,6 +468,24 @@ class ControlPlane:
             "created_at": _iso(workflow.created_at),
         }
 
+    @staticmethod
+    def _validate_direct_id(
+        registration: Any, payload: dict[str, Any], kind: str
+    ) -> None:
+        # Direct dictionary callers bypass FastAPI's request schema. In
+        # particular, an empty workflow ID must not become name-only registration.
+        if not isinstance(registration, dict):
+            return
+        value = payload.get("id")
+        if value is not None and (
+            not isinstance(value, str) or not 1 <= len(value) <= 128
+        ):
+            raise api_error(
+                422,
+                f"invalid_{kind}_id",
+                f"{kind.capitalize()} IDs must contain 1-128 characters",
+            )
+
     def register_agent(
         self,
         identity: Identity,
@@ -405,14 +494,34 @@ class ControlPlane:
     ) -> tuple[int, dict[str, Any]]:
         require_role(identity, "author")
         payload = _payload(registration)
+        self._validate_direct_id(registration, payload, "agent")
         key, request_hash = self._key_and_hash(payload, idempotency_key)
         operation = "agent.register"
         replay = self._replay(
             self._idempotency_record(identity, operation, key, request_hash)
         )
-        if replay:
+        if replay is not None:
             return replay
+        try:
+            return self._register_agent(
+                identity, payload, key, request_hash, operation
+            )
+        except HTTPException as exc:
+            replay = self._record_registration_error(
+                identity, operation, key, request_hash, exc
+            )
+            if replay is not None:
+                return replay
+            raise
 
+    def _register_agent(
+        self,
+        identity: Identity,
+        payload: dict[str, Any],
+        key: str | None,
+        request_hash: str,
+        operation: str,
+    ) -> tuple[int, dict[str, Any]]:
         agent_id = payload["id"]
         revision = int(payload.get("revision", 1))
         existing = self.session.scalar(
@@ -512,6 +621,101 @@ class ControlPlane:
             raise api_error(404, "agent_not_found", "Agent definition not found")
         return self._agent_body(agent)
 
+    def _lock_workflow_identity(
+        self,
+        identity: Identity,
+        workflow_id: str,
+        name: str,
+        *,
+        adopt_name: bool,
+    ) -> tuple[str, list[WorkflowDefinition]]:
+        """Insert first, then lock and validate every relevant legacy revision."""
+
+        dialect = self.session.get_bind().dialect.name
+        while True:
+            if dialect in {"sqlite", "postgresql"}:
+                if dialect == "sqlite":
+                    from sqlalchemy.dialects.sqlite import insert
+                else:
+                    from sqlalchemy.dialects.postgresql import insert
+                self.session.execute(
+                    insert(WorkflowIdentity)
+                    .values(tenant_id=identity.tenant_id, id=workflow_id, name=name)
+                    .on_conflict_do_nothing()
+                )
+            else:
+                try:
+                    with self.session.begin_nested():
+                        self.session.add(
+                            WorkflowIdentity(
+                                tenant_id=identity.tenant_id,
+                                id=workflow_id,
+                                name=name,
+                            )
+                        )
+                        self.session.flush()
+                except IntegrityError:
+                    pass
+
+            identities = list(
+                self.session.scalars(
+                    select(WorkflowIdentity)
+                    .where(
+                        WorkflowIdentity.tenant_id == identity.tenant_id,
+                        or_(
+                            WorkflowIdentity.id == workflow_id,
+                            WorkflowIdentity.name == name,
+                        ),
+                    )
+                    .order_by(WorkflowIdentity.id)
+                    .with_for_update()
+                )
+            )
+            revisions = list(
+                self.session.scalars(
+                    select(WorkflowDefinition)
+                    .where(
+                        WorkflowDefinition.tenant_id == identity.tenant_id,
+                        or_(
+                            WorkflowDefinition.id == workflow_id,
+                            WorkflowDefinition.name == name,
+                        ),
+                    )
+                    .order_by(WorkflowDefinition.id, WorkflowDefinition.revision)
+                    .with_for_update()
+                )
+            )
+            name_ids = {row.id for row in identities if row.name == name}
+            name_ids.update(row.id for row in revisions if row.name == name)
+            id_names = {row.name for row in identities if row.id == workflow_id}
+            id_names.update(row.name for row in revisions if row.id == workflow_id)
+
+            if adopt_name and len(name_ids) == 1 and workflow_id not in name_ids:
+                # A name-only request adopts a custom ID that won the insert
+                # race. Ambiguous legacy name mappings never take this path.
+                workflow_id = next(iter(name_ids))
+                adopt_name = False
+                continue
+            if name_ids and name_ids != {workflow_id}:
+                raise api_error(
+                    409,
+                    "workflow_name_conflict",
+                    "Workflow name belongs to another ID or has ambiguous legacy IDs",
+                )
+            if id_names and id_names != {name}:
+                raise api_error(
+                    409,
+                    "workflow_id_conflict",
+                    "Workflow ID belongs to another name or has ambiguous legacy names",
+                )
+            if name_ids != {workflow_id} or id_names != {name}:
+                raise api_error(
+                    409,
+                    "workflow_identity_conflict",
+                    "Workflow identity could not be established unambiguously",
+                )
+            return workflow_id, revisions
+
     def register_workflow(
         self,
         identity: Identity,
@@ -520,16 +724,37 @@ class ControlPlane:
     ) -> tuple[int, dict[str, Any]]:
         require_role(identity, "author")
         payload = _payload(registration)
+        self._validate_direct_id(registration, payload, "workflow")
         key, request_hash = self._key_and_hash(payload, idempotency_key)
         operation = "workflow.register"
         replay = self._replay(
             self._idempotency_record(identity, operation, key, request_hash)
         )
-        if replay:
+        if replay is not None:
             return replay
+        try:
+            return self._register_workflow(
+                identity, payload, key, request_hash, operation
+            )
+        except HTTPException as exc:
+            replay = self._record_registration_error(
+                identity, operation, key, request_hash, exc
+            )
+            if replay is not None:
+                return replay
+            raise
 
+    def _register_workflow(
+        self,
+        identity: Identity,
+        payload: dict[str, Any],
+        key: str | None,
+        request_hash: str,
+        operation: str,
+    ) -> tuple[int, dict[str, Any]]:
+        name = payload["name"]
         graph = {
-            "name": payload["name"],
+            "name": name,
             "nodes": payload["nodes"],
             "limits": payload.get(
                 "limits", {"max_cost_usd": 2.50, "max_wall_clock_s": 90000}
@@ -537,31 +762,54 @@ class ControlPlane:
         }
         normalized = self._validated_graph(graph, identity)
         graph_hash = hash_value(normalized)
-        name_match = self.session.scalar(
-            select(WorkflowDefinition)
-            .where(
-                WorkflowDefinition.tenant_id == identity.tenant_id,
-                WorkflowDefinition.name == payload["name"],
-            )
-            .order_by(WorkflowDefinition.revision.desc())
-            .limit(1)
-        )
         requested_id = payload.get("id")
-        if requested_id and name_match and name_match.id != requested_id:
-            raise api_error(409, "workflow_name_conflict", "Workflow name belongs to another ID")
-        workflow_id = requested_id or (
-            name_match.id
-            if name_match
-            else f"wf_{hash_value([identity.tenant_id, payload['name']])[:12]}"
-        )
-        latest = self.session.scalar(
-            select(WorkflowDefinition)
-            .where(
-                WorkflowDefinition.tenant_id == identity.tenant_id,
-                WorkflowDefinition.id == workflow_id,
+        if requested_id is not None:
+            workflow_id = requested_id
+        else:
+            identity_match = self.session.scalar(
+                select(WorkflowIdentity).where(
+                    WorkflowIdentity.tenant_id == identity.tenant_id,
+                    WorkflowIdentity.name == name,
+                )
             )
-            .order_by(WorkflowDefinition.revision.desc())
-            .limit(1)
+            name_match = self.session.scalar(
+                select(WorkflowDefinition)
+                .where(
+                    WorkflowDefinition.tenant_id == identity.tenant_id,
+                    WorkflowDefinition.name == name,
+                )
+                .order_by(WorkflowDefinition.revision.desc(), WorkflowDefinition.id)
+                .limit(1)
+            )
+            workflow_id = (
+                identity_match.id
+                if identity_match is not None
+                else name_match.id
+                if name_match is not None
+                else f"wf_{hash_value([identity.tenant_id, name])[:12]}"
+            )
+
+        # Validation and candidate selection only read data. End that
+        # transaction before the identity insert takes the write lock.
+        self._reset_session()
+        workflow_id, revisions = self._lock_workflow_identity(
+            identity,
+            workflow_id,
+            name,
+            adopt_name=requested_id is None,
+        )
+        # The winner may have committed while this request validated. Re-read
+        # all decision state only after acquiring the identity write lock.
+        replay = self._replay(
+            self._idempotency_record(identity, operation, key, request_hash)
+        )
+        if replay is not None:
+            self._reset_session()
+            return replay
+        latest = max(
+            (row for row in revisions if row.id == workflow_id),
+            key=lambda row: row.revision,
+            default=None,
         )
         if latest is not None and latest.graph_hash == graph_hash:
             return self._commit_early(
@@ -583,7 +831,7 @@ class ControlPlane:
             tenant_id=identity.tenant_id,
             id=workflow_id,
             revision=revision,
-            name=payload["name"],
+            name=name,
             graph=normalized,
             graph_hash=graph_hash,
             created_by=identity.actor,
@@ -607,28 +855,10 @@ class ControlPlane:
                 .order_by(WorkflowDefinition.revision.desc())
                 .limit(1)
             )
-            if latest is None:
-                raise
-            if latest.graph_hash == graph_hash:
-                return self._commit_early(
-                    identity,
-                    operation,
-                    key,
-                    request_hash,
-                    (
-                        200,
-                        {
-                            "id": latest.id,
-                            "revision": latest.revision,
-                            "graph_hash": latest.graph_hash,
-                        },
-                    ),
-                )
-            if latest.revision >= revision:
-                # Another definition won this revision. Re-read through the
-                # normal path: the same key now conflicts or replays, while a
-                # different key allocates the next revision exactly once.
-                return self.register_workflow(identity, registration, idempotency_key)
+            if latest is not None and latest.revision >= revision:
+                # A legacy writer may not take the identity lock. Re-read via
+                # the normal path to replay or allocate the next revision once.
+                return self.register_workflow(identity, payload, key)
             raise
         return 201, receipt
 
@@ -1250,6 +1480,11 @@ class ControlPlane:
             replay = self._gateway_error_replay(identity, operation, key, request_hash)
             if replay is not None:
                 return replay
+            if not self._definitive_gateway_error(exc):
+                # The signal may have committed. Keep the same-actor claim
+                # pending so retry uses the same gateway request ID.
+                self._reset_session()
+                raise
             try:
                 if isinstance(exc.detail, dict):
                     self._reject_decision(
@@ -1340,6 +1575,9 @@ class ControlPlane:
                 if run.cancel_requested or run.status in TERMINAL_STATES:
                     return 200, self._cancellation_body(identity, run)
                 return replay
+            if not self._definitive_gateway_error(exc):
+                self._reset_session()
+                raise
             recorded = self._record_error(identity, operation, key, request_hash, exc)
             if recorded is not None:
                 run = self._run(identity, run_id)
@@ -1450,6 +1688,9 @@ class ControlPlane:
             replay = self._gateway_error_replay(identity, operation, key, request_hash)
             if replay is not None:
                 return replay
+            if not self._definitive_gateway_error(exc):
+                self._reset_session()
+                raise
             recorded = self._record_error(identity, operation, key, request_hash, exc)
             if recorded is not None:
                 return recorded

@@ -41,6 +41,19 @@ Cancellation prevents new dispatch and cooperatively interrupts agent work. An i
 - An uncertain effect remains in the recovery queue even when the run is cancelled.
 - Compensation is a separate explicit action. Cancellation is not rollback.
 
+## Ambiguous gateway timeouts and pending claims
+
+A `504 signal_observation_timeout` means the signal may have committed but its result was not observed. It is not a definitive rejection.
+
+1. Retry with the **same actor, idempotency key, and payload**. The pending claim and derived request ID preserve the original operation.
+2. Do not switch actors or generate a new key. Pending claims owned by another actor return `409`.
+3. Inspect the run and destination before any manual intervention. A later retry can replay the accepted result without repeating the transition.
+4. After upgrading from a version without actor binding, pending rows with `claim_actor = NULL` are deliberately rejected because their owner cannot be verified. Set the actor only when the original caller is known from authoritative logs; otherwise preserve the row for manual reconciliation.
+
+## Workflow identity conflicts
+
+A workflow name maps to one ID and an ID keeps one name within a tenant. Use the existing identity when registering a new graph revision. A `409 workflow_name_conflict`, `workflow_id_conflict`, or `workflow_identity_conflict` must not be bypassed by generating another ID. If legacy data contains multiple identities, preserve all referenced revisions and resolve the ambiguity explicitly before retrying.
+
 ## Projection lag and rebuild (local adapter)
 
 `projection.last_event_seq` is the newest event; `projected_event_seq` is the newest fold applied to the run view. Nonzero `lag_ms` means the inspector may be stale.
@@ -58,4 +71,4 @@ with SessionLocal() as session:
 PY
 ```
 
-Temporal deployments must rebuild from Temporal history through their projection worker; the local helper is not a Temporal-history reader.
+Automatic Temporal-history projection rebuilding is not currently implemented; the helper above reads only the local event log. For Temporal deployments, restore the projection from a database backup or use a purpose-built operator recovery tool before relying on inspector state.
