@@ -7,6 +7,10 @@ __pycache__/
 build/
 dist/
 
+# Coverage
+.coverage*
+coverage/
+
 # Local runtime state
 *.db
 *.sqlite

@@ -277,12 +277,16 @@ Run listing accepts `offset` and `limit`; event history accepts `after_seq` and 
 # Backend tests
 make test
 
+# Frontend tests and coverage
+npm --prefix frontend test
+npm --prefix frontend run test:coverage
+
 # Frontend static and production checks
 npm --prefix frontend run typecheck
 npm --prefix frontend run build
 ```
 
-The **176 backend tests** use isolated databases and deterministic activities. Coverage includes graph validation, tenant isolation, custom workflow identity races, durable registration-error replay, actor-bound pending claims, concurrent launch and rerun idempotency, parallel joins, approval expiry, stale leases, exact budget accounting, worker restart recovery, effect claims, and ambiguous publication.
+The backend suite contains **446 cases: 405 normal passes and 41 strict expected failures** that keep reproduced product bugs visible. The frontend suite contains **164 cases**, including one expected-failure recovery identity regression. Tests use isolated databases, temporary artifacts, deterministic activities, fake Temporal boundaries, mocked fetch, and jsdom. See [the test plan](TEST_PLAN.md) for priorities, coverage deltas, commands, and the complete bug register. Existing coverage includes graph validation, tenant isolation, custom workflow identity races, durable registration-error replay, actor-bound pending claims, concurrent launch and rerun idempotency, parallel joins, approval expiry, stale leases, exact budget accounting, worker restart recovery, effect claims, and ambiguous publication.
 
 The real Temporal worker and API have also been exercised with `WorkflowEnvironment.start_local()` and a scratch PostgreSQL database through approval, non-confirmable reconciliation, rejection, cancellation, and six-way concurrent approval. Additional live loops cover custom-ID races, durable error replay, accepted-signal timeout and same-actor recovery, one-attempt deterministic input failure, activity retry after a committed destination write, result-aware closed-workflow recovery without duplicate executions, concurrent final confirmations, two-process Postgres migration, and browser-driven recovery. Docker Compose has been statically validated but was not launched in the development environment.
 
@@ -300,6 +304,7 @@ The real Temporal worker and API have also been exercised with `WorkflowEnvironm
 
 - [Design specification](docs/SPEC.md)
 - [Ambiguous-write and recovery runbook](docs/RUNBOOK.md)
+- [Test plan, coverage, and known bugs](TEST_PLAN.md)
 - [Reference demo client](scripts/demo_reference.py)
 
 Private portfolio project.
