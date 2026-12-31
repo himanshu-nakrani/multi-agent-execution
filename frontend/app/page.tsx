@@ -6,18 +6,22 @@ export default function HomePage() {
   return (
     <>
       <div className="page-heading">
-        <p className="eyebrow">Control plane</p>
-        <h1>Versioned agents. Durable runs. Explicit recovery.</h1>
+        <p className="eyebrow">Operations console</p>
+        <h1>Monitor durable workflow runs.</h1>
         <p>
-          Register immutable definitions, pin a workflow revision at launch, and inspect the
-          authoritative event projection. Identity and roles come only from your bearer token.
+          Track execution, inspect exact artifacts and attempts, and resolve ambiguous external
+          effects. Registration and launch tools remain available below the run queue.
         </p>
+        <div className="page-actions">
+          <a className="button secondary" href="#runs">View runs</a>
+          <a className="button" href="#setup">Register &amp; launch</a>
+        </div>
       </div>
-      <div className="control-grid">
+      <RunList />
+      <div className="control-grid setup-section" id="setup">
         <RegistrationPanel />
         <RunLauncher />
       </div>
-      <RunList />
     </>
   );
 }

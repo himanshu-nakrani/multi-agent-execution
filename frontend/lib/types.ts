@@ -48,6 +48,9 @@ export interface RunSummary {
   workflow_id?: string;
   workflow_revision?: number;
   artifact_revision?: string | null;
+  parent_run_id?: string | null;
+  created_at?: string;
+  updated_at?: string;
   cost?: CostView;
   projection?: ProjectionView;
 }
@@ -116,7 +119,6 @@ export interface RunView extends RunSummary {
   workflow_revision: number;
   artifact_revision: string | null;
   approval_expires_at?: string | null;
-  parent_run_id?: string | null;
   completed_nodes: string[];
   nodes: NodeView[];
   attempts?: AttemptView[];
