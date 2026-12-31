@@ -4,9 +4,10 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { cancelRun, decide, getRun, listAllEvents, newIdempotencyKey } from "@/lib/api";
-import type { EventView, RunView } from "@/lib/types";
+import type { CancellationResponse, EventView, RunView } from "@/lib/types";
 import { useToken } from "./TokenProvider";
 import { ErrorMessage } from "./ErrorMessage";
+import { CompensationList } from "./CompensationList";
 
 function text(value: unknown): string {
   return value === undefined || value === null || value === "" ? "—" : String(value);
@@ -41,7 +42,9 @@ export function RunInspector({ runId }: { runId: string }) {
   const [artifactRevision, setArtifactRevision] = useState("");
   const [decisionPending, setDecisionPending] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
-  const [cancelResult, setCancelResult] = useState<unknown>(null);
+  const [cancelResult, setCancelResult] = useState<CancellationResponse | null>(null);
+  const cancelDialogRef = useRef<HTMLDialogElement | null>(null);
+  const keepRunButtonRef = useRef<HTMLButtonElement | null>(null);
   const decisionKeyRef = useRef<{ fingerprint: string; value: string } | null>(null);
   const cancelKeyRef = useRef<{ runId: string; value: string } | null>(null);
   const generationRef = useRef(0);
@@ -111,6 +114,7 @@ export function RunInspector({ runId }: { runId: string }) {
   useEffect(() => {
     generationRef.current += 1;
     actionGenerationRef.current += 1;
+    cancelDialogRef.current?.close();
     pollAbortRef.current?.abort();
     inFlightRef.current = false;
     eventsRef.current = [];
@@ -139,6 +143,7 @@ export function RunInspector({ runId }: { runId: string }) {
       inFlightRef.current = false;
       pollAbortRef.current?.abort();
       pollAbortRef.current = null;
+      cancelDialogRef.current?.close();
       window.clearInterval(interval);
     };
   }, [load, token]);
@@ -181,6 +186,13 @@ export function RunInspector({ runId }: { runId: string }) {
     void submitDecision("approve");
   }
 
+  function openCancellation() {
+    const dialog = cancelDialogRef.current;
+    if (!dialog || cancelPending || dialog.open) return;
+    dialog.showModal();
+    keepRunButtonRef.current?.focus();
+  }
+
   async function submitCancellation() {
     const actionGeneration = actionGenerationRef.current;
     const isCurrent = () => actionGenerationRef.current === actionGeneration;
@@ -201,7 +213,10 @@ export function RunInspector({ runId }: { runId: string }) {
     } catch (cancelError) {
       if (isCurrent()) setActionError(cancelError);
     } finally {
-      if (isCurrent()) setCancelPending(false);
+      if (isCurrent()) {
+        setCancelPending(false);
+        cancelDialogRef.current?.close();
+      }
     }
   }
 
@@ -232,17 +247,67 @@ export function RunInspector({ runId }: { runId: string }) {
           {run && <span className={`status status-${run.status.replace(/[^a-z0-9_-]/gi, "-")}`}>{run.status}</span>}
           <button className="button secondary" type="button" onClick={() => void load()} disabled={loading}>{loading ? "Refreshing…" : "Refresh"}</button>
           {run && !TERMINAL_RUN_STATES[run.status] && !run.cancel_requested && (
-            <button className="button danger" type="button" onClick={() => void submitCancellation()} disabled={cancelPending}>
+            <button className="button danger" type="button" onClick={openCancellation} disabled={cancelPending}>
               {cancelPending ? "Cancelling…" : "Cancel run"}
             </button>
           )}
         </div>
       </div>
 
+      <dialog
+        ref={cancelDialogRef}
+        className="cancel-dialog"
+        aria-labelledby="cancel-dialog-title"
+        aria-describedby="cancel-dialog-description"
+        aria-busy={cancelPending}
+        onCancel={(event) => {
+          if (cancelPending) event.preventDefault();
+        }}
+      >
+        <h2 id="cancel-dialog-title">Cancel run <code>{runId}</code>?</h2>
+        <p id="cancel-dialog-description">
+          Cancellation stops new dispatch and cooperatively interrupts active work. It does <strong>not</strong> roll back remote effects; completed effects may require explicit compensation.
+        </p>
+        <div className="confirmation-actions">
+          <button ref={keepRunButtonRef} className="button secondary" type="button" onClick={() => cancelDialogRef.current?.close()} disabled={cancelPending}>
+            Keep run active
+          </button>
+          <button className="button danger" type="button" onClick={() => void submitCancellation()} disabled={cancelPending}>
+            {cancelPending ? "Cancelling…" : "Confirm cancellation"}
+          </button>
+        </div>
+      </dialog>
+
       <ErrorMessage error={error} title="Run inspection" />
       <ErrorMessage error={actionError} title="Run action" />
       {notice && <p className="success" role="status">{notice}</p>}
-      {cancelResult !== null && <details className="panel"><summary>Last cancellation response</summary><pre>{JSON.stringify(cancelResult, null, 2)}</pre></details>}
+      {cancelResult !== null && (
+        <section className="panel" aria-labelledby="cancellation-result-title">
+          <h2 id="cancellation-result-title">Cancellation result</h2>
+          <p>Run <code>{cancelResult.run_id}</code>: <strong>{cancelResult.status}</strong> · Cancellation requested: {cancelResult.cancel_requested ? "yes" : "no"}.</p>
+          {cancelResult.completed_effects.length > 0 && (
+            <div>
+              <h3>Completed effects</h3>
+              {cancelResult.completed_effects.map((effect) => (
+                <article className="record" key={effect.effect_key}>
+                  <strong>{effect.status}</strong> · {text(effect.node_id)} · {text(effect.destination)} · {text(effect.operation)}
+                  <code className="break-code">{effect.effect_key}</code>
+                  <small>Receipt: {text(effect.receipt_ref)}</small>
+                </article>
+              ))}
+            </div>
+          )}
+          {cancelResult.compensation_required.length > 0 && (
+            <div className="warning-message">
+              <strong>Explicit compensation is required.</strong>
+              <p>Cancellation does not roll back these remote effects. Review and compensate them explicitly.</p>
+              <Link className="button recovery-link" href="/recovery">Open recovery console</Link>
+              <CompensationList entries={cancelResult.compensation_required} />
+            </div>
+          )}
+          <details><summary>Raw cancellation response</summary><pre>{JSON.stringify(cancelResult, null, 2)}</pre></details>
+        </section>
+      )}
       {!run && loading && <p className="empty">Loading run…</p>}
 
       {run && (
@@ -326,7 +391,7 @@ export function RunInspector({ runId }: { runId: string }) {
               <h2 id="effects-title">External effects</h2>
               {run.effects.length === 0 ? <p className="empty">No effects recorded.</p> : run.effects.map((effect) => (
                 <article className="record" key={effect.effect_key}>
-                  <strong>{effect.status}</strong> · {text(effect.node_id)} · {text(effect.destination)}
+                  <strong>{effect.status}</strong> · {text(effect.node_id)} · {text(effect.destination)} · {text(effect.operation)}
                   <code className="break-code">{effect.effect_key}</code>
                   <small>Receipt: {text(effect.receipt_ref)}</small>
                   {effect.evidence !== undefined && effect.evidence !== null && (
@@ -357,11 +422,12 @@ export function RunInspector({ runId }: { runId: string }) {
             </section>
           </div>
 
-          {run.compensation_required.length > 0 && (
+          {run.compensation_required.length > 0 && cancelResult?.run_id !== run.run_id && (
             <section className="panel warning" aria-labelledby="compensation-title">
               <h2 id="compensation-title">Explicit compensation required</h2>
               <p>Cancellation or abandonment does not roll back remote systems. Review each completed effect and perform any declared compensation explicitly.</p>
-              <pre>{JSON.stringify(run.compensation_required, null, 2)}</pre>
+              <Link className="button recovery-link" href="/recovery">Open recovery console</Link>
+              <CompensationList entries={run.compensation_required} />
             </section>
           )}
 

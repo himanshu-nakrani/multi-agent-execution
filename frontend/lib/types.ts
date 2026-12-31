@@ -101,6 +101,15 @@ export interface EffectView {
   evidence?: string | null;
 }
 
+export interface CompensationRequiredView {
+  effect_key: string;
+  node_id?: string | null;
+  destination?: string | null;
+  operation?: string | null;
+  receipt_ref?: string | null;
+  reason: string;
+}
+
 export interface ApprovalView {
   artifact_revision: string;
   accepted?: boolean | null;
@@ -126,7 +135,15 @@ export interface RunView extends RunSummary {
   projection: ProjectionView;
   effects: EffectView[];
   approvals: ApprovalView[];
-  compensation_required: JsonObject[];
+  compensation_required: CompensationRequiredView[];
+}
+
+export interface CancellationResponse {
+  run_id: string;
+  status: string;
+  cancel_requested: boolean;
+  completed_effects: EffectView[];
+  compensation_required: CompensationRequiredView[];
 }
 
 export interface EventView {

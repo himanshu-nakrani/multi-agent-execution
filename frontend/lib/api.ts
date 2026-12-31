@@ -1,5 +1,6 @@
 import type {
   AgentReceipt,
+  CancellationResponse,
   DecisionCreation,
   EventView,
   ReconciliationCreation,
@@ -215,8 +216,8 @@ export function decide(
   );
 }
 
-export function cancelRun(runId: string, idempotencyKey: string): Promise<unknown> {
-  return post(`/v1/runs/${encodeURIComponent(runId)}/cancel`, undefined, idempotencyKey);
+export function cancelRun(runId: string, idempotencyKey: string): Promise<CancellationResponse> {
+  return post<CancellationResponse>(`/v1/runs/${encodeURIComponent(runId)}/cancel`, undefined, idempotencyKey);
 }
 
 export function reconcile(
