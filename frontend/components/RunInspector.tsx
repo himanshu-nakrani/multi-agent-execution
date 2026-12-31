@@ -35,6 +35,8 @@ export function RunInspector({ runId }: { runId: string }) {
   const { token, loaded } = useToken();
   const [run, setRun] = useState<RunView | null>(null);
   const [events, setEvents] = useState<EventView[]>([]);
+  const [eventQuery, setEventQuery] = useState("");
+  const [eventType, setEventType] = useState("all");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [eventError, setEventError] = useState<unknown>(null);
@@ -123,6 +125,8 @@ export function RunInspector({ runId }: { runId: string }) {
     cancelKeyRef.current = null;
     setRun(null);
     setEvents([]);
+    setEventQuery("");
+    setEventType("all");
     setLoading(false);
     setError(null);
     setEventError(null);
@@ -237,6 +241,14 @@ export function RunInspector({ runId }: { runId: string }) {
         })),
       ) ?? [];
   const projectionLagging = run ? run.projection.lag_ms > 0 || run.projection.last_event_seq !== run.projection.projected_event_seq : false;
+  const eventTypes = [...new Set(events.map((event) => event.type))].sort();
+  const normalizedEventQuery = eventQuery.trim().toLowerCase();
+  const eventFiltersActive = normalizedEventQuery.length > 0 || eventType !== "all";
+  const visibleEvents = events.filter((event) => {
+    const matchesQuery = !normalizedEventQuery || [event.type, event.event_id, event.trace_id]
+      .some((value) => value.toLowerCase().includes(normalizedEventQuery));
+    return matchesQuery && (eventType === "all" || event.type === eventType);
+  }).sort((a, b) => a.seq - b.seq);
 
   return (
     <>
@@ -450,16 +462,36 @@ export function RunInspector({ runId }: { runId: string }) {
           <section className="panel" aria-labelledby="events-title">
             <h2 id="events-title">Event timeline</h2>
             <ErrorMessage error={eventError} title="Event timeline" />
-            {events.length === 0 && !eventError ? <p className="empty">No events returned.</p> : (
-              <ol className="timeline">
-                {[...events].sort((a, b) => a.seq - b.seq).map((event) => (
-                  <li key={event.event_id}>
-                    <div className="event-heading"><strong>#{event.seq} {event.type}</strong><time dateTime={event.created_at}>{event.created_at}</time></div>
-                    <small>Event <code>{event.event_id}</code> · Schema {event.schema_version} · Trace <code>{event.trace_id}</code></small>
-                    <details><summary>Event payload</summary><pre>{JSON.stringify(event.payload, null, 2)}</pre></details>
-                  </li>
-                ))}
-              </ol>
+            {events.length === 0 ? (!eventError && <p className="empty">No events returned.</p>) : (
+              <>
+                <div className="run-toolbar timeline-toolbar" aria-label="Event filters">
+                  <div className="field">
+                    <label htmlFor="event-search">Search events</label>
+                    <input id="event-search" type="search" value={eventQuery} onChange={(event) => setEventQuery(event.target.value)} placeholder="Type, event ID, or trace ID" />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="event-type-filter">Event type</label>
+                    <select id="event-type-filter" value={eventType} onChange={(event) => setEventType(event.target.value)}>
+                      <option value="all">All event types</option>
+                      {eventTypes.map((type) => <option key={type} value={type}>{type}</option>)}
+                      {eventType !== "all" && !eventTypes.includes(eventType) && <option value={eventType}>{eventType}</option>}
+                    </select>
+                  </div>
+                  <button className="button quiet clear-filters" type="button" onClick={() => { setEventQuery(""); setEventType("all"); }} disabled={!eventFiltersActive}>Clear filters</button>
+                </div>
+                <p className="timeline-count muted small" aria-live="polite">Showing {visibleEvents.length} of {events.length} events · Times shown locally.</p>
+                {visibleEvents.length === 0 ? <p className="empty">No events match the current filters.</p> : (
+                  <ol className="timeline">
+                    {visibleEvents.map((event) => (
+                      <li key={event.event_id}>
+                        <div className="event-heading"><strong>#{event.seq} {event.type}</strong><time dateTime={event.created_at} title={event.created_at}>{formatTimestamp(event.created_at)}</time></div>
+                        <small>Event <code>{event.event_id}</code> · Schema {event.schema_version} · Trace <code>{event.trace_id}</code></small>
+                        <details><summary>Event payload</summary><pre>{JSON.stringify(event.payload, null, 2)}</pre></details>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </>
             )}
           </section>
         </div>
