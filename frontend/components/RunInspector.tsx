@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { cancelRun, decide, getRun, listAllEvents, newIdempotencyKey } from "@/lib/api";
+import { formatStatus, formatTimestamp } from "@/lib/format";
 import type { CancellationResponse, EventView, RunView } from "@/lib/types";
 import { useToken } from "./TokenProvider";
 import { ErrorMessage } from "./ErrorMessage";
@@ -345,7 +346,8 @@ export function RunInspector({ runId }: { runId: string }) {
           <section className="panel" aria-labelledby="nodes-title">
             <h2 id="nodes-title">Nodes</h2>
             <p className="muted">Completed: {run.completed_nodes.length ? run.completed_nodes.join(", ") : "none"}</p>
-            <div className="table-wrap">
+            <p className="scroll-hint muted small">Scroll horizontally for output references, hashes, and errors.</p>
+            <div className="table-wrap wide-table" tabIndex={0} role="region" aria-label="Node projection table; scroll horizontally for all columns">
               <table>
                 <caption className="sr-only">Node projection states and output references</caption>
                 <thead><tr><th scope="col">Node</th><th scope="col">State</th><th scope="col">Attempts</th><th scope="col">Output reference</th><th scope="col">Output hash</th><th scope="col">Error</th></tr></thead>
@@ -353,7 +355,7 @@ export function RunInspector({ runId }: { runId: string }) {
                   {run.nodes.map((node) => (
                     <tr key={node.id}>
                       <th scope="row">{node.id}</th>
-                      <td>{node.state}</td>
+                      <td><span className={`status status-${node.state.replace(/[^a-z0-9_-]/gi, "-")}`}>{formatStatus(node.state)}</span></td>
                       <td>{node.attempts}</td>
                       <td><code className="break-code">{text(node.output_ref)}</code></td>
                       <td><code className="break-code">{text(node.output_hash)}</code></td>
@@ -375,17 +377,28 @@ export function RunInspector({ runId }: { runId: string }) {
           <section className="panel" aria-labelledby="attempts-title">
             <h2 id="attempts-title">Attempt history</h2>
             {attempts.length === 0 ? <p className="empty">No detailed attempts returned; node attempt counts are shown above.</p> : (
-              <div className="table-wrap"><table>
-                <caption className="sr-only">Activity attempt leases and outputs</caption>
-                <thead><tr><th scope="col">Node</th><th scope="col">Ordinal</th><th scope="col">Status</th><th scope="col">Lease</th><th scope="col">Input ref</th><th scope="col">Output ref</th><th scope="col">Started</th><th scope="col">Finished</th><th scope="col">Error</th></tr></thead>
-                <tbody>{attempts.map((attempt) => (
-                  <tr key={`${attempt.node_id}-${attempt.ordinal}`}>
-                    <th scope="row">{text(attempt.node_id)}</th><td>{attempt.ordinal}</td><td>{attempt.status}</td>
-                    <td><code>{text(attempt.lease_id)}</code></td><td><code>{text(attempt.input_ref)}</code></td>
-                    <td><code>{text(attempt.output_ref)}</code></td><td>{text(attempt.started_at)}</td><td>{text(attempt.finished_at)}</td><td>{text(attempt.error_class)}</td>
-                  </tr>
-                ))}</tbody>
-              </table></div>
+              <div className="attempt-list">
+                {attempts.map((attempt) => (
+                  <article className="attempt-card" key={`${attempt.node_id}-${attempt.ordinal}`}>
+                    <div className="attempt-heading">
+                      <div><strong>{text(attempt.node_id)}</strong><small>Attempt {attempt.ordinal}</small></div>
+                      <span className={`status status-${attempt.status.replace(/[^a-z0-9_-]/gi, "-")}`}>{formatStatus(attempt.status)}</span>
+                    </div>
+                    {attempt.error_class && <p className="attempt-error">Error: <code>{attempt.error_class}</code></p>}
+                    <details>
+                      <summary>Lease, artifact references, and timing</summary>
+                      <dl className="attempt-details">
+                        <div><dt>Lease</dt><dd><code>{text(attempt.lease_id)}</code></dd></div>
+                        <div><dt>Input reference</dt><dd><code>{text(attempt.input_ref)}</code></dd></div>
+                        <div><dt>Output reference</dt><dd><code>{text(attempt.output_ref)}</code></dd></div>
+                        <div><dt>Output hash</dt><dd><code>{text(attempt.output_hash)}</code></dd></div>
+                        <div><dt>Started</dt><dd>{attempt.started_at ? <time dateTime={attempt.started_at} title={attempt.started_at}>{formatTimestamp(attempt.started_at)}</time> : "—"}</dd></div>
+                        <div><dt>Finished</dt><dd>{attempt.finished_at ? <time dateTime={attempt.finished_at} title={attempt.finished_at}>{formatTimestamp(attempt.finished_at)}</time> : "—"}</dd></div>
+                      </dl>
+                    </details>
+                  </article>
+                ))}
+              </div>
             )}
           </section>
 
@@ -415,7 +428,7 @@ export function RunInspector({ runId }: { runId: string }) {
                 <article className="record" key={`${approval.artifact_revision}-${approval.actor ?? "unknown"}-${index}`}>
                   <strong>{text(approval.decision ?? approval.status)}</strong> · <code>{approval.artifact_revision}</code>
                   <small>Actor: {text(approval.actor)} · Role: {text(approval.role)}</small>
-                  <small>Decided: {text(approval.decided_at)} · Expires: {text(approval.expires_at)}</small>
+                  <small>Decided: {formatTimestamp(approval.decided_at)} · Expires: {formatTimestamp(approval.expires_at)}</small>
                   {approval.accepted !== undefined && approval.accepted !== null && (
                     <small>Attempt result: <strong>{approval.accepted ? "Accepted" : "Rejected"}</strong></small>
                   )}

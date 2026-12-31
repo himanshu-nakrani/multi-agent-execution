@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listRuns } from "@/lib/api";
+import { formatStatus, formatTimestamp } from "@/lib/format";
 import type { RunSummary } from "@/lib/types";
 import { useToken } from "./TokenProvider";
 import { ErrorMessage } from "./ErrorMessage";
@@ -13,12 +14,6 @@ const ATTENTION_RUN_STATES: Record<string, true> = {
   expired: true,
   failed: true,
 };
-
-function formatTimestamp(value: string | undefined): string {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
-}
 
 export function RunList() {
   const { token, loaded } = useToken();
@@ -135,8 +130,8 @@ export function RunList() {
               <select id="run-status-filter" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
                 <option value="all">All statuses</option>
                 <option value="attention">Needs attention</option>
-                {statuses.map((status) => <option key={status} value={status}>{status.replaceAll("_", " ")}</option>)}
-                {statusFilter !== "all" && statusFilter !== "attention" && !statuses.includes(statusFilter) && <option value={statusFilter}>{statusFilter.replaceAll("_", " ")}</option>}
+                {statuses.map((status) => <option key={status} value={status}>{formatStatus(status)}</option>)}
+                {statusFilter !== "all" && statusFilter !== "attention" && !statuses.includes(statusFilter) && <option value={statusFilter}>{formatStatus(statusFilter)}</option>}
               </select>
             </div>
             <button className="button quiet clear-filters" type="button" onClick={() => { setQuery(""); setStatusFilter("all"); }} disabled={!filtersActive}>Clear filters</button>
@@ -157,7 +152,7 @@ export function RunList() {
                           {run.workflow_revision ? <small>Revision {run.workflow_revision}</small> : null}
                           {run.parent_run_id && <small className="parent-run" title={run.parent_run_id}>↳ Rerun of {run.parent_run_id}</small>}
                         </td>
-                        <td><span className={`status status-${run.status.replace(/[^a-z0-9_-]/gi, "-")}`}>{run.status.replaceAll("_", " ")}</span></td>
+                        <td><span className={`status status-${run.status.replace(/[^a-z0-9_-]/gi, "-")}`}>{formatStatus(run.status)}</span></td>
                         <td>{timestamp ? <time dateTime={timestamp} title={run.created_at ? `Created ${formatTimestamp(run.created_at)}` : undefined}>{formatTimestamp(timestamp)}</time> : "—"}</td>
                         <td><Link className="button secondary table-action" href={`/runs/${encodeURIComponent(run.run_id)}`} aria-label={`Inspect run ${run.run_id}`}>Inspect</Link></td>
                       </tr>
