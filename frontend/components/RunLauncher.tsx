@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRun, newIdempotencyKey } from "@/lib/api";
 import { parseJsonObject } from "@/lib/json";
@@ -24,9 +24,23 @@ export function RunLauncher() {
   const [accepted, setAccepted] = useState<RunAccepted | null>(null);
   const [pending, setPending] = useState(false);
   const keyRef = useRef<KeyState | null>(null);
+  const generationRef = useRef(0);
+
+  useEffect(() => {
+    generationRef.current += 1;
+    keyRef.current = null;
+    setAccepted(null);
+    setError(null);
+    setPending(false);
+    return () => {
+      generationRef.current += 1;
+    };
+  }, [token]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const generation = generationRef.current;
+    const isCurrent = () => generationRef.current === generation;
     setError(null);
     setAccepted(null);
     let inputs: JsonObject;
@@ -53,12 +67,13 @@ export function RunLauncher() {
     setPending(true);
     try {
       const result = await createRun(run, idempotencyKey);
+      if (!isCurrent()) return;
       setAccepted(result);
       keyRef.current = null;
     } catch (launchError) {
-      setError(launchError);
+      if (isCurrent()) setError(launchError);
     } finally {
-      setPending(false);
+      if (isCurrent()) setPending(false);
     }
   }
 

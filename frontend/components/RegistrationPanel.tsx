@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { registerAgent, registerWorkflow } from "@/lib/api";
 import { parseJsonObject } from "@/lib/json";
@@ -51,9 +51,24 @@ export function RegistrationPanel() {
   const [agentReceipt, setAgentReceipt] = useState<AgentReceipt | null>(null);
   const [workflowReceipt, setWorkflowReceipt] = useState<WorkflowReceipt | null>(null);
   const [pending, setPending] = useState<"agent" | "workflow" | null>(null);
+  const generationRef = useRef(0);
+
+  useEffect(() => {
+    generationRef.current += 1;
+    setAgentError(null);
+    setWorkflowError(null);
+    setAgentReceipt(null);
+    setWorkflowReceipt(null);
+    setPending(null);
+    return () => {
+      generationRef.current += 1;
+    };
+  }, [token]);
 
   async function submitAgent(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const generation = generationRef.current;
+    const isCurrent = () => generationRef.current === generation;
     setAgentError(null);
     setAgentReceipt(null);
     let registration;
@@ -65,16 +80,19 @@ export function RegistrationPanel() {
     }
     setPending("agent");
     try {
-      setAgentReceipt(await registerAgent(registration));
+      const receipt = await registerAgent(registration);
+      if (isCurrent()) setAgentReceipt(receipt);
     } catch (error) {
-      setAgentError(error);
+      if (isCurrent()) setAgentError(error);
     } finally {
-      setPending(null);
+      if (isCurrent()) setPending(null);
     }
   }
 
   async function submitWorkflow(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const generation = generationRef.current;
+    const isCurrent = () => generationRef.current === generation;
     setWorkflowError(null);
     setWorkflowReceipt(null);
     let registration;
@@ -86,11 +104,12 @@ export function RegistrationPanel() {
     }
     setPending("workflow");
     try {
-      setWorkflowReceipt(await registerWorkflow(registration));
+      const receipt = await registerWorkflow(registration);
+      if (isCurrent()) setWorkflowReceipt(receipt);
     } catch (error) {
-      setWorkflowError(error);
+      if (isCurrent()) setWorkflowError(error);
     } finally {
-      setPending(null);
+      if (isCurrent()) setPending(null);
     }
   }
 
