@@ -7,13 +7,14 @@ import { getRun, listRuns, newIdempotencyKey, reconcile } from "@/lib/api";
 import type { RunView } from "@/lib/types";
 import { useToken } from "./TokenProvider";
 import { ErrorMessage } from "./ErrorMessage";
+import { CompensationList } from "./CompensationList";
 
 function needsRecovery(run: RunView): boolean {
   return run.status === "needs_reconciliation" || run.status === "expired" ||
     run.compensation_required.length > 0 || run.effects.some((effect) => effect.status === "uncertain");
 }
 
-function RecoveryCard({ run, onResolved }: { run: RunView; onResolved: () => Promise<void> }) {
+function RecoveryCard({ run, onResolved, stale }: { run: RunView; onResolved: () => Promise<void>; stale: boolean }) {
   const candidates = run.effects.filter((effect) => effect.status === "uncertain");
   const [effectKey, setEffectKey] = useState(candidates[0]?.effect_key ?? "");
   const activeEffectKey = candidates.some((effect) => effect.effect_key === effectKey)
@@ -31,7 +32,7 @@ function RecoveryCard({ run, onResolved }: { run: RunView; onResolved: () => Pro
         <span className={`status status-${run.status.replace(/[^a-z0-9_-]/gi, "-")}`}>{run.status}</span>
       </div>
       {run.compensation_required.length > 0 && (
-        <div className="warning-message"><strong>Compensation may be required.</strong><pre>{JSON.stringify(run.compensation_required, null, 2)}</pre></div>
+        <div className="warning-message"><strong>Compensation may be required.</strong><CompensationList entries={run.compensation_required} /></div>
       )}
       {candidates.length === 0 ? (
         <p className="empty">No uncertain effect was returned. Inspect the run for expired-approval or compensation details; no reconciliation action is available here.</p>
@@ -43,6 +44,7 @@ function RecoveryCard({ run, onResolved }: { run: RunView; onResolved: () => Pro
           effectKey={activeEffectKey}
           onEffectKeyChange={setEffectKey}
           onResolved={onResolved}
+          stale={stale}
         />
       )}
     </article>
@@ -55,12 +57,14 @@ function RecoveryForm({
   effectKey,
   onEffectKeyChange,
   onResolved,
+  stale,
 }: {
   run: RunView;
   candidates: RunView["effects"];
   effectKey: string;
   onEffectKeyChange: (effectKey: string) => void;
   onResolved: () => Promise<void>;
+  stale: boolean;
 }) {
   const { token } = useToken();
   const [resolution, setResolution] = useState<"confirmed" | "abandoned">("confirmed");
@@ -71,10 +75,26 @@ function RecoveryForm({
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState("");
   const keyRef = useRef<{ fingerprint: string; value: string } | null>(null);
+  const selectedEffect = candidates.find((effect) => effect.effect_key === effectKey) ?? candidates[0];
+  const summaryId = `effect-summary-${run.run_id}`;
+  const consequenceId = `consequence-${run.run_id}`;
+
+  useEffect(() => {
+    if (stale) {
+      setAcknowledged(false);
+      setNotice("");
+    } else {
+      setError(null);
+    }
+  }, [stale]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!token || !effectKey || !acknowledged) return;
+    if (stale) {
+      setError(new Error("Refresh the recovery queue successfully before submitting this snapshot"));
+      return;
+    }
+    if (!token || !effectKey || !acknowledged || pending) return;
     if (resolution === "confirmed" && !evidence.trim()) {
       setError(new Error("Evidence is required to confirm the original external effect"));
       return;
@@ -115,10 +135,18 @@ function RecoveryForm({
       <form onSubmit={submit} className="stack">
         <div className="field">
           <label htmlFor={`effect-${run.run_id}`}>Effect to reconcile</label>
-          <select id={`effect-${run.run_id}`} value={effectKey} onChange={(event) => onEffectKeyChange(event.target.value)}>
-            {candidates.map((effect) => <option key={effect.effect_key} value={effect.effect_key}>{effect.node_id ?? "node"} · {effect.status} · {effect.effect_key}</option>)}
+          <select id={`effect-${run.run_id}`} value={effectKey} onChange={(event) => onEffectKeyChange(event.target.value)} aria-describedby={summaryId}>
+            {candidates.map((effect) => <option key={effect.effect_key} value={effect.effect_key}>{effect.node_id ?? "node"} · {effect.operation ?? "operation"} · {effect.effect_key}</option>)}
           </select>
         </div>
+        <dl className="effect-summary" id={summaryId}>
+          <div><dt>Node</dt><dd>{selectedEffect?.node_id ?? "—"}</dd></div>
+          <div><dt>Destination</dt><dd>{selectedEffect?.destination ?? "—"}</dd></div>
+          <div><dt>Operation</dt><dd>{selectedEffect?.operation ?? "—"}</dd></div>
+          <div><dt>Status</dt><dd>{selectedEffect?.status ?? "—"}</dd></div>
+          <div><dt>Effect key</dt><dd><code>{selectedEffect?.effect_key ?? effectKey}</code></dd></div>
+          <div><dt>Receipt</dt><dd><code>{selectedEffect?.receipt_ref || "—"}</code></dd></div>
+        </dl>
         <fieldset className="resolution-picker">
           <legend>Operator resolution</legend>
           <label><input type="radio" name={`resolution-${run.run_id}`} value="confirmed" checked={resolution === "confirmed"} onChange={() => { setResolution("confirmed"); setAcknowledged(false); setError(null); setNotice(""); }} /> Confirm original receipt</label>
@@ -129,8 +157,8 @@ function RecoveryForm({
         ) : (
           <div className="field"><label htmlFor={`reason-${run.run_id}`}>Abandonment reason</label><textarea id={`reason-${run.run_id}`} value={reason} onChange={(event) => { setReason(event.target.value); setAcknowledged(false); setError(null); setNotice(""); }} rows={3} required placeholder="Why the effect must not be resumed" /></div>
         )}
-        <div className={`consequence ${resolution === "abandoned" ? "warning" : ""}`}>
-          <h3>Before you confirm: consequences</h3>
+        <div className={`consequence ${resolution === "abandoned" ? "warning" : ""}`} id={consequenceId}>
+          <h3>Before you {resolution === "confirmed" ? "confirm receipt" : "abandon effect"}: consequences</h3>
           {resolution === "confirmed" ? (
             <p>This records that the <strong>original</strong> external effect completed and resumes the run when allowed. It does not prove the destination by itself and must not be used to justify a second write. Your evidence and actor identity are recorded.</p>
           ) : (
@@ -138,9 +166,9 @@ function RecoveryForm({
           )}
           <p>Local effect-key uniqueness cannot guarantee exactly one remote write. Only destination deduplication or a queryable receipt can prove that.</p>
         </div>
-        <label className="acknowledgement"><input type="checkbox" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} required /> I reviewed the consequence and evidence for this exact effect.</label>
-        <button className={`button ${resolution === "abandoned" ? "danger" : ""}`} type="submit" disabled={!token || pending || !acknowledged || !effectKey}>
-          {pending ? "Recording…" : resolution === "confirmed" ? "Confirm receipt and resume" : "Confirm abandonment"}
+        <label className="acknowledgement"><input type="checkbox" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} aria-describedby={`${summaryId} ${consequenceId}`} required /> I reviewed the consequence and evidence for this exact effect.</label>
+        <button className={`button ${resolution === "abandoned" ? "danger" : ""}`} type="submit" disabled={!token || pending || !acknowledged || !effectKey || stale}>
+          {stale ? "Refresh required" : pending ? "Recording…" : resolution === "confirmed" ? "Confirm receipt and resume" : "Confirm abandonment"}
         </button>
         <p className="muted small">Unchanged retries reuse the same Idempotency-Key.</p>
       </form>
@@ -155,9 +183,12 @@ export function RecoveryConsole() {
   const [runs, setRuns] = useState<RunView[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  const [stale, setStale] = useState(false);
+  const [lastSuccess, setLastSuccess] = useState<Date | null>(null);
   const generationRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const inFlightRef = useRef(false);
+  const staleWarningRef = useRef<HTMLParagraphElement | null>(null);
 
   const load = useCallback(async () => {
     const generation = ++generationRef.current;
@@ -207,8 +238,13 @@ export function RecoveryConsole() {
       if (!isCurrent()) return;
       setRuns(recovered);
       setError(null);
+      setStale(false);
+      setLastSuccess(new Date());
     } catch (loadError) {
-      if (isCurrent()) setError(loadError);
+      if (isCurrent()) {
+        setError(loadError);
+        setStale(true);
+      }
     } finally {
       if (isCurrent()) {
         inFlightRef.current = false;
@@ -221,6 +257,8 @@ export function RecoveryConsole() {
     inFlightRef.current = false;
     setRuns([]);
     setError(null);
+    setStale(false);
+    setLastSuccess(null);
     setLoading(false);
     void load();
     if (!token) return;
@@ -237,16 +275,21 @@ export function RecoveryConsole() {
     };
   }, [load, token]);
 
+  useEffect(() => {
+    if (stale) staleWarningRef.current?.focus();
+  }, [stale]);
+
   return (
     <section aria-labelledby="recovery-list-title">
       <div className="section-heading">
-        <div><h2 id="recovery-list-title">Recovery queue</h2><p className="muted">Runs needing reconciliation, expired runs, and runs with compensation requirements. Refreshes every 5 seconds.</p></div>
+        <div><h2 id="recovery-list-title">Recovery queue</h2><p className="muted">Runs needing reconciliation, expired runs, and runs with compensation requirements. Refreshes every 5 seconds.</p>{lastSuccess && <p className="muted small">Last successful refresh: <time dateTime={lastSuccess.toISOString()}>{lastSuccess.toLocaleTimeString()}</time></p>}</div>
         <button className="button secondary" type="button" onClick={() => void load()} disabled={!token || loading}>{loading ? "Refreshing…" : "Refresh"}</button>
       </div>
       {!token && <p className="empty panel">Save an operator bearer token to load the recovery queue.</p>}
       <ErrorMessage error={error} title="Recovery queue" />
+      {stale && runs.length > 0 && <p ref={staleWarningRef} tabIndex={-1} className="warning-message">The queue could not be refreshed. These cards are a stale snapshot; reconciliation is disabled until a refresh succeeds.</p>}
       {token && !loading && runs.length === 0 && !error && <p className="empty panel">No runs currently need operator recovery.</p>}
-      <div className="stack">{runs.map((run) => <RecoveryCard key={run.run_id} run={run} onResolved={load} />)}</div>
+      <div className="stack">{runs.map((run) => <RecoveryCard key={run.run_id} run={run} onResolved={load} stale={stale} />)}</div>
     </section>
   );
 }
