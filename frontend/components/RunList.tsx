@@ -8,6 +8,8 @@ import type { RunSummary } from "@/lib/types";
 import { useToken } from "./TokenProvider";
 import { ErrorMessage } from "./ErrorMessage";
 
+const PAGE_SIZE = 25;
+
 const ATTENTION_RUN_STATES: Record<string, true> = {
   waiting_for_approval: true,
   needs_reconciliation: true,
@@ -22,11 +24,15 @@ export function RunList() {
   const [statusFilter, setStatusFilter] = useState("all");
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
   const generationRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const inFlightRef = useRef(false);
+  const runsRef = useRef<RunSummary[]>([]);
+  const expandedRef = useRef(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (older = false) => {
     const generation = ++generationRef.current;
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -36,9 +42,13 @@ export function RunList() {
     if (!token) {
       if (isCurrent()) {
         inFlightRef.current = false;
+        runsRef.current = [];
+        expandedRef.current = false;
         setRuns([]);
+        setHasMore(false);
         setError(null);
         setLoading(false);
+        setLoadingOlder(false);
       }
       return;
     }
@@ -46,12 +56,19 @@ export function RunList() {
     if (isCurrent()) {
       inFlightRef.current = true;
       setLoading(true);
+      setLoadingOlder(older);
       setError(null);
     }
     try {
-      const nextRuns = await listRuns({ limit: 100, signal: controller.signal });
+      const offset = older ? runsRef.current.length : 0;
+      const nextRuns = await listRuns({ offset, limit: PAGE_SIZE, signal: controller.signal });
       if (!isCurrent()) return;
-      setRuns(nextRuns);
+      const combined = older ? [...runsRef.current, ...nextRuns] : nextRuns;
+      const deduplicated = [...new Map(combined.map((run) => [run.run_id, run])).values()];
+      runsRef.current = deduplicated;
+      expandedRef.current = deduplicated.length > PAGE_SIZE;
+      setRuns(deduplicated);
+      setHasMore(nextRuns.length === PAGE_SIZE);
       setError(null);
     } catch (loadError) {
       if (isCurrent()) setError(loadError);
@@ -59,22 +76,27 @@ export function RunList() {
       if (isCurrent()) {
         inFlightRef.current = false;
         setLoading(false);
+        setLoadingOlder(false);
       }
     }
   }, [token]);
 
   useEffect(() => {
     inFlightRef.current = false;
+    runsRef.current = [];
+    expandedRef.current = false;
     setRuns([]);
     setQuery("");
     setStatusFilter("all");
     setError(null);
     setLoading(false);
-    void load();
+    setLoadingOlder(false);
+    setHasMore(false);
+    void load(false);
     if (!token) return;
     const interval = window.setInterval(() => {
-      if (inFlightRef.current) return;
-      void load();
+      if (inFlightRef.current || expandedRef.current) return;
+      void load(false);
     }, 5000);
     return () => {
       generationRef.current += 1;
@@ -102,12 +124,13 @@ export function RunList() {
       <div className="section-heading">
         <div>
           <h2 id="runs-title">Workflow runs</h2>
-          <p className="muted">Up to 100 newest runs, tenant-scoped on the server. Refreshes every 5 seconds.</p>
+          <p className="muted">{PAGE_SIZE} runs per page, tenant-scoped on the server. Refreshes every 5 seconds.</p>
         </div>
-        <button className="button secondary" type="button" onClick={() => void load()} disabled={!loaded || !token || loading}>
-          {loading ? "Refreshing…" : "Refresh"}
+        <button className="button secondary" type="button" onClick={() => void load(false)} disabled={!loaded || !token || loading}>
+          {loading && !loadingOlder ? "Refreshing…" : runs.length > PAGE_SIZE ? "Refresh latest" : "Refresh"}
         </button>
       </div>
+      {runs.length > PAGE_SIZE && <p className="pagination-note muted small">Automatic refresh is paused while older pages are loaded. Choose “Refresh latest” to return to the newest page.</p>}
       {!loaded && <p className="empty" role="status">Restoring browser token…</p>}
       {loaded && !token && <p className="empty">Save a bearer token to list runs.</p>}
       <ErrorMessage error={error} title="Run list" />
@@ -116,8 +139,8 @@ export function RunList() {
       {runs.length > 0 && (
         <>
           <div className="run-summary" aria-label="Run summary">
-            <span className="summary-chip"><strong>{runs.length}</strong> total</span>
-            <span className={`summary-chip ${attentionCount > 0 ? "attention" : ""}`}><strong>{attentionCount}</strong> need attention</span>
+            <span className="summary-chip"><strong>{runs.length}</strong> loaded</span>
+            <span className={`summary-chip ${attentionCount > 0 ? "attention" : ""}`} title="Attention count covers loaded runs only"><strong>{attentionCount}</strong> need attention</span>
             <span className="summary-chip" aria-live="polite"><strong>{visibleRuns.length}</strong> shown</span>
           </div>
           <div className="run-toolbar" aria-label="Run filters">
@@ -162,6 +185,15 @@ export function RunList() {
               </table>
             </div>
           )}
+          {hasMore && (
+            <div className="pagination-actions">
+              <button className="button secondary" type="button" onClick={() => void load(true)} disabled={loading}>
+                {loadingOlder ? "Loading older runs…" : "Load older runs"}
+              </button>
+              <span className="muted small">{runs.length} loaded</span>
+            </div>
+          )}
+          {!hasMore && runs.length > PAGE_SIZE && <p className="pagination-note muted small">End of loaded run history.</p>}
         </>
       )}
     </section>

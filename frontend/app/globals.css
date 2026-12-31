@@ -226,6 +226,8 @@ details pre { margin-bottom: 0; }
 td small { display: block; margin-top: 0.25rem; color: var(--muted); }
 .parent-run { max-width: 15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-action { padding: 0.35rem 0.65rem; white-space: nowrap; }
+.pagination-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.75rem; margin-top: 0.85rem; }
+.pagination-note { margin: 0.65rem 0; }
 
 .recovery-card { min-width: 0; border-left: 4px solid #f79009; }
 .recovery-card .section-heading h2 { overflow-wrap: anywhere; }
