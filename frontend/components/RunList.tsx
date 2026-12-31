@@ -21,7 +21,7 @@ function formatTimestamp(value: string | undefined): string {
 }
 
 export function RunList() {
-  const { token } = useToken();
+  const { token, loaded } = useToken();
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -109,14 +109,15 @@ export function RunList() {
           <h2 id="runs-title">Workflow runs</h2>
           <p className="muted">Up to 100 newest runs, tenant-scoped on the server. Refreshes every 5 seconds.</p>
         </div>
-        <button className="button secondary" type="button" onClick={() => void load()} disabled={!token || loading}>
+        <button className="button secondary" type="button" onClick={() => void load()} disabled={!loaded || !token || loading}>
           {loading ? "Refreshing…" : "Refresh"}
         </button>
       </div>
-      {!token && <p className="empty">Save a bearer token to list runs.</p>}
+      {!loaded && <p className="empty" role="status">Restoring browser token…</p>}
+      {loaded && !token && <p className="empty">Save a bearer token to list runs.</p>}
       <ErrorMessage error={error} title="Run list" />
-      {token && loading && runs.length === 0 && <p className="empty" role="status">Loading runs…</p>}
-      {token && !loading && runs.length === 0 && !error && <p className="empty">No runs returned for this identity. Register a workflow and launch the first run below.</p>}
+      {loaded && token && loading && runs.length === 0 && <p className="empty" role="status">Loading runs…</p>}
+      {loaded && token && !loading && runs.length === 0 && !error && <p className="empty">No runs returned for this identity. Register a workflow and launch the first run below.</p>}
       {runs.length > 0 && (
         <>
           <div className="run-summary" aria-label="Run summary">

@@ -179,7 +179,7 @@ function RecoveryForm({
 }
 
 export function RecoveryConsole() {
-  const { token } = useToken();
+  const { token, loaded } = useToken();
   const [runs, setRuns] = useState<RunView[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -283,12 +283,13 @@ export function RecoveryConsole() {
     <section aria-labelledby="recovery-list-title">
       <div className="section-heading">
         <div><h2 id="recovery-list-title">Recovery queue</h2><p className="muted">Runs needing reconciliation, expired runs, and runs with compensation requirements. Refreshes every 5 seconds.</p>{lastSuccess && <p className="muted small">Last successful refresh: <time dateTime={lastSuccess.toISOString()}>{lastSuccess.toLocaleTimeString()}</time></p>}</div>
-        <button className="button secondary" type="button" onClick={() => void load()} disabled={!token || loading}>{loading ? "Refreshing…" : "Refresh"}</button>
+        <button className="button secondary" type="button" onClick={() => void load()} disabled={!loaded || !token || loading}>{loading ? "Refreshing…" : "Refresh"}</button>
       </div>
-      {!token && <p className="empty panel">Save an operator bearer token to load the recovery queue.</p>}
+      {!loaded && <p className="empty panel" role="status">Restoring browser token…</p>}
+      {loaded && !token && <p className="empty panel">Save an operator bearer token to load the recovery queue.</p>}
       <ErrorMessage error={error} title="Recovery queue" />
       {stale && runs.length > 0 && <p ref={staleWarningRef} tabIndex={-1} className="warning-message">The queue could not be refreshed. These cards are a stale snapshot; reconciliation is disabled until a refresh succeeds.</p>}
-      {token && !loading && runs.length === 0 && !error && <p className="empty panel">No runs currently need operator recovery.</p>}
+      {loaded && token && !loading && runs.length === 0 && !error && <p className="empty panel">No runs currently need operator recovery.</p>}
       <div className="stack">{runs.map((run) => <RecoveryCard key={run.run_id} run={run} onResolved={load} stale={stale} />)}</div>
     </section>
   );

@@ -3,6 +3,7 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import { TokenForm } from "@/components/TokenForm";
 import { TokenProvider } from "@/components/TokenProvider";
+import { NavLinks } from "@/components/NavLinks";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -15,19 +16,17 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
     <html lang="en">
       <body>
         <TokenProvider>
+          <a className="skip-link" href="#main-content">Skip to main content</a>
           <header className="site-header">
             <div className="header-inner">
               <div>
                 <Link className="brand" href="/">Durable execution</Link>
-                <nav aria-label="Main navigation">
-                  <Link href="/">Control plane</Link>
-                  <Link href="/recovery">Recovery console</Link>
-                </nav>
+                <NavLinks />
               </div>
               <TokenForm />
             </div>
           </header>
-          <main className="container">{children}</main>
+          <main className="container" id="main-content" tabIndex={-1}>{children}</main>
         </TokenProvider>
       </body>
     </html>

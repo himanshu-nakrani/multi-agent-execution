@@ -31,7 +31,7 @@ function mergeEvents(current: EventView[], incoming: EventView[]): EventView[] {
 }
 
 export function RunInspector({ runId }: { runId: string }) {
-  const { token } = useToken();
+  const { token, loaded } = useToken();
   const [run, setRun] = useState<RunView | null>(null);
   const [events, setEvents] = useState<EventView[]>([]);
   const [loading, setLoading] = useState(false);
@@ -220,6 +220,9 @@ export function RunInspector({ runId }: { runId: string }) {
     }
   }
 
+  if (!loaded) {
+    return <section className="panel"><h1>Run inspector</h1><p className="empty" role="status">Restoring browser token…</p></section>;
+  }
   if (!token) {
     return <section className="panel"><h1>Run inspector</h1><p className="empty">Save a bearer token to inspect this run.</p></section>;
   }
